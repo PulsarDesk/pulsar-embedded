@@ -151,7 +151,30 @@ All code here is written for this project from the specs in `docs/spec/`. Other 
 (ProsperoLight, ProsperoSunshine, ps5upload) were read for facts about the console's interfaces only; no code was
 copied. The app's packaging step runs ProsperoLight's GPL-licensed native tools, pinned by digest.
 
+## 🌌 The Pulsar family
+
+| | Project | |
+|---|---|---|
+| 🖥️ | [**Pulsar Desktop**](https://github.com/PulsarDesk/pulsar-desktop) | Pulsar for Windows, macOS and Linux |
+| 📱 | [**Pulsar Mobile**](https://github.com/PulsarDesk/pulsar-mobile) | Pulsar for Android phones, tablets and TVs |
+| 🛰️ | [**Pulsar Relay**](https://github.com/PulsarDesk/relay) | Your own Pulsar server |
+| 🧩 | [**pulsar-core**](https://github.com/PulsarDesk/pulsar-core) | The shared engine behind the apps |
+| 🌐 | [**pulsardesk.com**](https://pulsardesk.com) | The website |
+
 ## 📜 License
 
 [GPL-3.0-or-later](LICENSE). Third-party parts shipped in the app folder are listed in
 [app/LICENSES.md](app/LICENSES.md) and in the app (Settings › About › Open source licenses).
+
+---
+
+<p align="center">
+  <a href="https://github.com/PulsarDesk/pulsar-desktop">🖥️ Pulsar Desktop</a> ·
+  <a href="https://github.com/PulsarDesk/pulsar-mobile">📱 Pulsar Mobile</a> ·
+  <a href="https://github.com/PulsarDesk/relay">🛰️ Pulsar Relay</a> ·
+  <a href="https://pulsardesk.com">🌐 pulsardesk.com</a>
+</p>
+
+<p align="center">
+  <sub>Free software under the <a href="LICENSE">GNU GPLv3 or later</a>. Like Pulsar? A ⭐ helps other people find it.</sub>
+</p>
