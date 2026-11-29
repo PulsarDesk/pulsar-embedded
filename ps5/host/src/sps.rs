@@ -271,22 +271,23 @@ pub fn stream_info(unit: &[u8], is_hevc: bool) -> Option<StreamInfo> {
 mod tests {
 	use super::*;
 
-	// Streams from the PS5's own encoder (firmware 13.60); ffprobe gives the same numbers.
+	// Parameter sets (VPS / SPS / PPS only, no picture) from the PS5's own encoder (firmware 13.60); ffprobe gives
+	// the same numbers.
 	#[test]
 	fn ps5_h264_1080p() {
-		let info = stream_info(include_bytes!("../tests/data/h264-1080p-head.h264"), false).unwrap();
+		let info = stream_info(include_bytes!("../tests/data/h264-1080p-ps.h264"), false).unwrap();
 		assert_eq!(info, StreamInfo { hevc: false, profile: 77, level: 50, coded_width: 1920, coded_height: 1088, visible_width: 1920, visible_height: 1080, bit_depth: 8, references: 1 });
 	}
 
 	#[test]
 	fn ps5_hevc_1080p_keeps_nine_references() {
-		let info = stream_info(&include_bytes!("../tests/data/rfi-full.h265")[..2048], true).unwrap();
+		let info = stream_info(include_bytes!("../tests/data/hevc-1080p-ps.h265"), true).unwrap();
 		assert_eq!(info, StreamInfo { hevc: true, profile: 1, level: 150, coded_width: 1920, coded_height: 1088, visible_width: 1920, visible_height: 1080, bit_depth: 8, references: 9 });
 	}
 
 	#[test]
 	fn ps5_hevc_2160p() {
-		let info = stream_info(include_bytes!("../tests/data/hevc-2160p-head.h265"), true).unwrap();
+		let info = stream_info(include_bytes!("../tests/data/hevc-2160p-ps.h265"), true).unwrap();
 		assert_eq!((info.level, info.coded_width, info.coded_height, info.visible_height, info.references), (180, 3840, 2160, 2160, 9));
 	}
 

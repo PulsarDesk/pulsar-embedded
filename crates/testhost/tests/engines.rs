@@ -19,8 +19,19 @@ use pulsar_host_engine::{AudioSource, Backends, BusyPolicy, Codec, DropFilter, F
 use pulsar_rtp::annexb::{self, ParamSets};
 use testhost::{FileVideoSource, LogInput, SilentAudio, SourceLog, OPUS_SILENCE_10MS_STEREO};
 
-const H264: &[u8] = include_bytes!("../../pulsar-rtp/tests/data/ps5-1080p60.h264");
-const H265: &[u8] = include_bytes!("../../pulsar-rtp/tests/data/ps5-1080p60.h265");
+/// The PS5 recordings in `pulsar-rtp/tests/data/` (they show a real console's home screen, so they are not in the
+/// public repository): `None` without them, and every test here then says so and passes.
+fn recording(codec: Codec) -> Option<&'static [u8]> {
+	let name = if codec == Codec::H264 { "ps5-1080p60.h264" } else { "ps5-1080p60.h265" };
+	let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pulsar-rtp/tests/data").join(name);
+	match std::fs::read(path) {
+		Ok(v) => Some(&*Box::leak(v.into_boxed_slice())),
+		Err(_) => {
+			eprintln!("skipped: no PS5 recording {name} (not in the public repository)");
+			None
+		}
+	}
+}
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -76,13 +87,13 @@ impl RigOptions {
 	}
 }
 
-async fn rig(o: RigOptions) -> Rig {
+async fn rig(o: RigOptions) -> Option<Rig> {
+	let stream = recording(o.codec)?;
 	let relay = pulsar_relay::Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 	let relay_addr = relay.local_addr().unwrap().to_string();
 	tokio::spawn(relay.run());
 
 	let dir = scratch();
-	let stream = if o.codec == Codec::H264 { H264 } else { H265 };
 	let source = FileVideoSource::new(o.codec, stream, 60, 1920, 1080).unwrap().fake_rfi(o.fake_rfi);
 	if o.fail_first_open {
 		source.fail_next_open("the encoder is busy");
@@ -129,7 +140,7 @@ async fn rig(o: RigOptions) -> Rig {
 	});
 	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, ..HostExtras::default() }).await.unwrap();
 	host.wait_registered(Duration::from_secs(5)).await.expect("the host registers with the local relay");
-	Rig { relay: relay_addr, host, codec: o.codec, frames, log, input, events, dir, params }
+	Some(Rig { relay: relay_addr, host, codec: o.codec, frames, log, input, events, dir, params })
 }
 
 impl Rig {
@@ -223,7 +234,7 @@ fn indices(rig: &Rig, rec: &Rec) -> Vec<usize> {
 }
 
 async fn clean_stream(codec: Codec) {
-	let rig = rig(RigOptions::new(codec)).await;
+	let Some(rig) = rig(RigOptions::new(codec)).await else { return };
 	let rec = Rec::default();
 	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
 	assert_eq!(client.info().codec, codec);
@@ -319,7 +330,7 @@ async fn random_loss_is_repaired_by_fec_and_nack() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.fec_from_start = Some(true); // parity from the first frame, as on a WAN path
 	o.drop_filter = Some(random_video_loss(30));
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	// A fixed rate: this test is about repair, not about the controller's reaction to loss.
@@ -369,7 +380,7 @@ async fn a_long_burst_gets_a_keyframe_and_the_stream_goes_on() {
 	let dark = Arc::new(AtomicBool::new(false));
 	let mut o = RigOptions::new(Codec::H264);
 	o.drop_filter = Some(blackout(dark.clone()));
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.adaptive = false;
@@ -425,7 +436,7 @@ async fn rfi_heals_a_lost_frame_without_a_keyframe() {
 	let mut o = RigOptions::new(Codec::H265);
 	o.fake_rfi = true;
 	o.drop_filter = Some(filter);
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.adaptive = false;
@@ -467,7 +478,7 @@ async fn rfi_heals_a_lost_frame_without_a_keyframe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_reaches_the_sink_and_feedback_comes_back() {
-	let rig = rig(RigOptions::new(Codec::H265)).await;
+	let Some(rig) = rig(RigOptions::new(Codec::H265)).await else { return };
 	let rec = Rec::default();
 	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
 	// Input belongs to the client that has the stream.
@@ -523,7 +534,7 @@ async fn raw_audio_arrives_as_l16_in_play_order_and_losses_are_counted() {
 	});
 	let mut o = RigOptions::new(Codec::H265);
 	o.drop_filter = Some(filter);
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.audio_quality = AudioQuality::Raw;
@@ -559,7 +570,7 @@ async fn passwords_gate_the_host() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
 	o.password = "correct horse";
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let otp = rig.host.one_time_password();
 	assert_eq!(otp.len(), 9);
 
@@ -609,7 +620,7 @@ async fn a_live_prompt_takes_the_password_typed_and_a_cancel_says_goodbye() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
 	o.password = "correct horse";
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let prompt = |asks: &Arc<AtomicU8>| {
 		let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 		(tx, pulsar_client_engine::PasswordPrompt { asks: asks.clone(), passwords: Arc::new(tokio::sync::Mutex::new(rx)) })
@@ -657,7 +668,7 @@ async fn a_paired_device_connects_without_a_password() {
 	use pulsar_client_engine::pulsar_core::service::DataMsg;
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let paired = |rec: &Rec| {
 		rec.events.lock().unwrap().iter().find_map(|e| match e {
 			ClientEvent::Data(DataMsg::PairResult { paired, reason }) => Some((*paired, reason.clone())),
@@ -706,7 +717,7 @@ async fn a_paired_device_connects_without_a_password() {
 async fn a_device_let_in_moments_ago_reconnects_without_the_password() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let mut p = rig.params();
 	p.password = rig.host.one_time_password();
 	let rec = Rec::default();
@@ -736,7 +747,7 @@ async fn a_view_only_device_watches_and_its_input_is_dropped() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
 	o.approve = Some(pulsar_host_engine::Approval::ViewOnly);
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.approval_wait = Duration::from_secs(10);
@@ -781,7 +792,7 @@ async fn a_device_let_in_by_allow_pairs_after_the_host_says_yes() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.unattended = false;
 	o.approve = Some(pulsar_host_engine::Approval::Allow);
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.approval_wait = Duration::from_secs(10);
@@ -798,7 +809,7 @@ async fn a_device_let_in_by_allow_pairs_after_the_host_says_yes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_device_is_refused_and_a_reconnect_takes_over() {
-	let rig = rig(RigOptions::new(Codec::H264)).await;
+	let Some(rig) = rig(RigOptions::new(Codec::H264)).await else { return };
 	let a = Rec::default();
 	let client_a = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(a.clone())).await.unwrap();
 	until("A streams", Duration::from_secs(10), || a.frames() >= 30).await;
@@ -839,7 +850,7 @@ async fn a_second_device_is_refused_and_a_reconnect_takes_over() {
 async fn the_takeover_policy_lets_the_newcomer_in() {
 	let mut o = RigOptions::new(Codec::H265);
 	o.busy = BusyPolicy::Takeover;
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let a = Rec::default();
 	let client_a = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(a.clone())).await.unwrap();
 	until("A streams", Duration::from_secs(10), || a.frames() >= 20).await;
@@ -857,7 +868,7 @@ async fn the_takeover_policy_lets_the_newcomer_in() {
 async fn the_share_policy_lets_many_devices_watch_one_encode() {
 	let mut o = RigOptions::new(Codec::H265);
 	o.busy = BusyPolicy::Share;
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let a = Rec::default();
 	let client_a = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(a.clone())).await.unwrap();
 	until("A streams", Duration::from_secs(10), || a.frames() >= 20).await;
@@ -893,7 +904,7 @@ async fn the_share_policy_lets_many_devices_watch_one_encode() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bitrate_step_is_applied_to_the_running_encoder() {
-	let rig = rig(RigOptions::new(Codec::H264)).await;
+	let Some(rig) = rig(RigOptions::new(Codec::H264)).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.adaptive = false;
@@ -921,7 +932,7 @@ async fn a_bitrate_step_is_applied_to_the_running_encoder() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_address_needs_no_relay_id() {
-	let rig = rig(RigOptions::new(Codec::H265)).await;
+	let Some(rig) = rig(RigOptions::new(Codec::H265)).await else { return };
 	let port = rig.host.local_addr().unwrap().port();
 	let rec = Rec::default();
 	let mut p = rig.params();
@@ -947,7 +958,7 @@ async fn a_direct_address_needs_no_relay_id() {
 async fn a_capture_that_fails_to_open_is_reported_and_the_next_request_works() {
 	let mut o = RigOptions::new(Codec::H264);
 	o.fail_first_open = true;
-	let rig = rig(o).await;
+	let Some(rig) = rig(o).await else { return };
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.adaptive = false;

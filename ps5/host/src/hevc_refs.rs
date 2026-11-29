@@ -187,12 +187,23 @@ mod tests {
 		out
 	}
 
+	/// The PS5 recording `tests/data/rfi-full.h265` (it shows a real console's home screen, so it is not in the
+	/// public repository): `None` without it, and the tests using it say so and pass.
+	fn rfi_recording() -> Option<Vec<u8>> {
+		let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rfi-full.h265");
+		let data = std::fs::read(path).ok();
+		if data.is_none() {
+			eprintln!("skipped: no PS5 recording tests/data/rfi-full.h265 (not in the public repository)");
+		}
+		data
+	}
+
 	/// A stream captured on a PS5 (13.60, `full` record): the encoder was told after frame 100 that frame 100
 	/// was lost, and after frame 202 that the frames from 200 on were (latency-probe E2).
 	#[test]
 	fn the_frame_after_an_invalidation_skips_the_lost_ones() {
-		let stream = include_bytes!("../tests/data/rfi-full.h265");
-		let f = frames(stream);
+		let Some(stream) = rfi_recording() else { return };
+		let f = frames(&stream);
 		assert_eq!(f.len(), 400);
 		assert_eq!(used_references(f[0]), Some(vec![]));
 		// Ordinary frames predict from the one before.
@@ -207,8 +218,8 @@ mod tests {
 
 	#[test]
 	fn pending_finds_the_recovery_frame() {
-		let stream = include_bytes!("../tests/data/rfi-full.h265");
-		let f = frames(stream);
+		let Some(stream) = rfi_recording() else { return };
+		let f = frames(&stream);
 		// Counters are 1-based: frame i has counter i + 1.
 		let mut p = Pending::new(201);
 		assert_eq!(p.frame(204, f[203], false), Verdict::Recovered);

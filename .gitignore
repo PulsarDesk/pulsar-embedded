@@ -10,6 +10,9 @@ testclient-out/
 # Recorded streams, logs, generated pictures
 *.h265
 *.h264
+# Parameter sets only (no picture): the stream-info tests read them.
+!ps5/host/tests/data/*-ps.h264
+!ps5/host/tests/data/*-ps.h265
 *.264
 *.265
 *.log
