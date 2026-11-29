@@ -1,4 +1,6 @@
-<h1 align="center">Pulsar Embedded</h1>
+<p align="center">
+  <a href="https://pulsardesk.com"><img src=".github/assets/hero.png" alt="Pulsar for PS5: your PC, on your PS5" width="100%"></a>
+</p>
 
 <h3 align="center">Pulsar remote desktop and game streaming on game consoles and TVs.</h3>
 
@@ -13,8 +15,25 @@
 <p align="center">
   <a href="https://github.com/PulsarDesk/pulsar-embedded/releases"><img src="https://img.shields.io/github/v/release/PulsarDesk/pulsar-embedded?include_prereleases&style=flat-square&color=5B57E0&label=version" alt="Version"></a>
   <a href="https://github.com/PulsarDesk/pulsar-embedded/actions"><img src="https://img.shields.io/github/actions/workflow/status/PulsarDesk/pulsar-embedded/release.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/releases"><img src="https://img.shields.io/github/downloads/PulsarDesk/pulsar-embedded/total?style=flat-square&color=13B3D4" alt="Downloads"></a>
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/stargazers"><img src="https://img.shields.io/github/stars/PulsarDesk/pulsar-embedded?style=flat-square&color=5B57E0" alt="Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3%2B-5B57E0?style=flat-square" alt="License: GPLv3+"></a>
 </p>
+
+<p align="center"><img src=".github/assets/feat-client.png" alt="On the PS5: 4K at 120 fps, HDR10, split screen of up to four computers, FSR upscaling, your DualSense, keyboard and mouse" width="100%"></p>
+
+<p align="center"><img src=".github/assets/feat-host.png" alt="Share the PS5: the console's hardware encoder, game sound, virtual controllers, allow or deny, always encrypted, signed updates" width="100%"></p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/home.jpg" alt="Home screen: saved computers and this PS5's host card"></td>
+<td width="50%"><img src="docs/screenshots/stream-menu.jpg" alt="The in-stream menu"></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshots/split-screen.jpg" alt="Split screen set-up: four computers, a controller each"></td>
+<td width="50%"><img src="docs/screenshots/settings.jpg" alt="Stream settings"></td>
+</tr>
+</table>
 
 Part of [Pulsar](https://pulsardesk.com), the free, open-source TeamViewer / Parsec alternative: no account, no
 subscription, no tracking. It talks to [Pulsar Desktop](https://github.com/PulsarDesk/pulsar-desktop) (Windows,
