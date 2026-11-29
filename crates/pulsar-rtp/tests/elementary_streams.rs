@@ -1,6 +1,9 @@
 //! Round trips over real PS5 hardware-encoder output (`tests/data/`, captured on a PS5 with
 //! firmware 13.60: 1080p60, one slice per frame, no B-frames, no access-unit delimiters,
 //! parameter sets only in front of the first IDR).
+//!
+//! The recordings show a real console's home screen, so they are not in the public repository: put them in
+//! `tests/data/` to run these tests; without them each test says so and passes.
 
 use std::time::{Duration, Instant};
 
@@ -8,11 +11,21 @@ use pulsar_rtp::annexb::{self, AccessUnitSplitter, ParamSets};
 use pulsar_rtp::rtp::Header;
 use pulsar_rtp::{micros_to_90k, Codec, Depacketizer, VideoPacketizer, VideoReceiver, RTP_MAX_PACKET, VIDEO_PAYLOAD_TYPE};
 
-const H264: &[u8] = include_bytes!("data/ps5-1080p60.h264");
-const H265: &[u8] = include_bytes!("data/ps5-1080p60.h265");
+/// A recording from `tests/data/`, read once; `None` when it is not there.
+fn recording(name: &str) -> Option<&'static [u8]> {
+	let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+	std::fs::read(path).ok().map(|v| &*Box::leak(v.into_boxed_slice()))
+}
 
-fn streams() -> [(Codec, &'static [u8], usize); 2] {
-	[(Codec::H264, H264, 420), (Codec::H265, H265, 400)]
+fn streams() -> Vec<(Codec, &'static [u8], usize)> {
+	let found: Vec<_> = [(Codec::H264, "ps5-1080p60.h264", 420), (Codec::H265, "ps5-1080p60.h265", 400)]
+		.into_iter()
+		.filter_map(|(codec, name, frames)| recording(name).map(|es| (codec, es, frames)))
+		.collect();
+	if found.is_empty() {
+		eprintln!("skipped: no PS5 recordings in tests/data (not in the public repository)");
+	}
+	found
 }
 
 /// The capture timestamp of frame `i` at 59.94 fps (µs).
@@ -66,19 +79,24 @@ fn the_samples_split_into_one_access_unit_per_frame() {
 #[test]
 fn bare_keyframes_get_the_cached_parameter_sets() {
 	// H.265 sample: IDR at frames 0 and 2, VPS/SPS/PPS only in front of frame 0.
-	let aus = AccessUnitSplitter::split(Codec::H265, H265);
+	let Some(h265) = recording("ps5-1080p60.h265") else {
+		eprintln!("skipped: no PS5 recording in tests/data (not in the public repository)");
+		return;
+	};
+	let aus = AccessUnitSplitter::split(Codec::H265, h265);
 	assert!(annexb::au_has_irap(Codec::H265, aus[2]));
 	let types = |au: &[u8]| annexb::nals(au).map(|n| (n[0] >> 1) & 0x3F).collect::<Vec<_>>();
 	assert_eq!(types(aus[0]), vec![32, 33, 34, 20]);
 	assert_eq!(types(aus[2]), vec![20], "the encoder repeats no parameter sets");
-	let (sent, _) = packetize(Codec::H265, H265);
+	let (sent, _) = packetize(Codec::H265, h265);
 	assert_eq!(types(&sent[2]), vec![32, 33, 34, 20]);
 	assert_eq!(&sent[2][sent[2].len() - aus[2].len()..], aus[2]);
 	// H.264 sample: IDR at frames 0 and 123.
-	let aus = AccessUnitSplitter::split(Codec::H264, H264);
+	let Some(h264) = recording("ps5-1080p60.h264") else { return };
+	let aus = AccessUnitSplitter::split(Codec::H264, h264);
 	let types = |au: &[u8]| annexb::nals(au).map(|n| n[0] & 0x1F).collect::<Vec<_>>();
 	assert_eq!(types(aus[123]), vec![5]);
-	let (sent, _) = packetize(Codec::H264, H264);
+	let (sent, _) = packetize(Codec::H264, h264);
 	assert_eq!(types(&sent[123]), vec![7, 8, 5]);
 	assert_eq!(sent[1], aus[1], "other frames are untouched");
 }
@@ -176,7 +194,11 @@ fn the_receiver_reorders_a_shuffled_stream() {
 #[test]
 fn after_a_loss_the_receiver_resumes_at_the_next_keyframe() {
 	// H.264 sample: IDR at frames 0 and 123. Lose one packet of frame 60.
-	let (sent, pkts) = packetize(Codec::H264, H264);
+	let Some(h264) = recording("ps5-1080p60.h264") else {
+		eprintln!("skipped: no PS5 recording in tests/data (not in the public repository)");
+		return;
+	};
+	let (sent, pkts) = packetize(Codec::H264, h264);
 	let mut r = VideoReceiver::new(Codec::H264, false);
 	r.set_max_delay_ms(60.0);
 	let t0 = Instant::now();
@@ -220,7 +242,11 @@ fn rfi_resumes_at_a_tagged_frame_of_the_real_stream() {
 	let mut p = VideoPacketizer::with_ids(codec, 9, 500);
 	let mut sent = Vec::new();
 	let mut pkts = Vec::new();
-	for (i, au) in AccessUnitSplitter::split(codec, H265).into_iter().enumerate().take(60) {
+	let Some(h265) = recording("ps5-1080p60.h265") else {
+		eprintln!("skipped: no PS5 recording in tests/data (not in the public repository)");
+		return;
+	};
+	for (i, au) in AccessUnitSplitter::split(codec, h265).into_iter().enumerate().take(60) {
 		let mut au = au.to_vec();
 		ps.apply(&mut au);
 		if i == 33 {
