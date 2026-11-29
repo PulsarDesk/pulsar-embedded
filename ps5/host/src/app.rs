@@ -1041,6 +1041,9 @@ struct Brain {
 	updater: crate::update::Updater,
 	/// The last update state seen, to start an automatic install once when an offer appears.
 	update_seen: pulsar_console_ui::UpdateState,
+	/// The title's last "alive" message, and whether a system screen was over it then.
+	title_alive_at: Option<Instant>,
+	title_intercepted: bool,
 	/// When updates are looked for next (`None` = not on a schedule; see `UpdateCheck`).
 	update_next: Option<Instant>,
 	/// Settings › Controller › Test vibration: when the test rumble stops.
@@ -2792,6 +2795,10 @@ impl Brain {
 				self.feed_pad();
 			}
 			Event::Key(usage, down) => self.on_key(usage, down),
+			Event::Alive(intercepted) => {
+				self.title_alive_at = Some(Instant::now());
+				self.title_intercepted = intercepted;
+			}
 			Event::Refresh(id) => self.refresh_id = Some(id),
 			Event::Output(_, h, id) => {
 				self.refresh_id = Some(id);
@@ -3205,11 +3212,23 @@ impl Brain {
 		}
 	}
 
+	/// A remote client's keys reach the menus while the app is in front and not streaming (see `remote_ui`).
+	fn remote_keys(&mut self) {
+		let in_front = self.terminal.is_some()
+			&& !self.title_intercepted
+			&& self.title_alive_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+		crate::remote_ui::set_takes_keys(in_front && !self.ui.pad_goes_to_stream());
+		for (usage, down) in crate::remote_ui::drain() {
+			self.on_key(usage, down);
+		}
+	}
+
 	fn remote_control(&mut self) {
 		if let Some(m) = self.update_mock.as_mut() {
 			m.advance();
 		}
 		self.update_tick();
+		self.remote_keys();
 		if self.remote_at.elapsed() < Duration::from_secs(1) {
 			return;
 		}
@@ -3546,6 +3565,8 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 		update_mock: None,
 		updater: crate::update::Updater::default(),
 		update_seen: pulsar_console_ui::UpdateState::None,
+		title_alive_at: None,
+		title_intercepted: false,
 		update_next: None,
 		rumble_test_until: None,
 		displays: Vec::new(),

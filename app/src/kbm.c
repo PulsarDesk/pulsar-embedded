@@ -1,22 +1,31 @@
 /* kbm.c - see kbm.h. Record layouts: docs/spec/ps5-app-native.md 6.6. GPL-3.0-or-later. */
 #include "kbm.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "log.h"
 #include "sce.h"
 
-enum { KB_SLOTS = 12, MOUSE_SLOTS = 8, KB_RECORD = 96, MOUSE_RECORD = 40 };
+/* Every signed-in user's devices (at most four users): the virtual keyboard and mouse a remote Pulsar client makes
+ * belong to the user in front, who need not be the one who started the app. */
+enum { USERS = 4, KB_INDICES = 12, MOUSE_INDICES = 8, KB_SLOTS = USERS * KB_INDICES, MOUSE_SLOTS = USERS * MOUSE_INDICES,
+       KB_RECORD = 96, MOUSE_RECORD = 40 };
 
 static int32_t user = -1;
 static int ready_kb, ready_mouse;
 static int32_t kb[KB_SLOTS], mouse[MOUSE_SLOTS];
-/* The index each handle was opened at, so that a later try opens only the others. */
+/* The index each handle was opened at, and for which user, so that a later try opens only the others. */
 static int kb_at[KB_SLOTS], mouse_at[MOUSE_SLOTS];
+static int32_t kb_user[KB_SLOTS], mouse_user[MOUSE_SLOTS];
 static int kbs, mice;
 /* A keyboard or mouse record that said "connected" was logged once per handle. */
 static uint8_t kb_live[KB_SLOTS], mouse_live[MOUSE_SLOTS];
 static uint64_t next_open_us;
+/* Per handle since the last summary: records read, and how many said "connected" (a 10 s log line while any
+ * handle reads something, to see which user and index a keyboard really arrives at). */
+static uint32_t kb_reads[KB_SLOTS], kb_conn[KB_SLOTS];
+static uint64_t next_summary_us;
 /* Keys held now, as HID usages (a bit per usage). */
 static uint8_t held[32];
 static uint32_t mouse_held;
@@ -32,11 +41,23 @@ void kbm_start(int32_t user_id)
              (unsigned)mouse_mod, ready_mouse ? "ready" : "off");
 }
 
-static int held_at(const int *at, int n, int index)
+static int held_at(const int *at, const int32_t *who, int n, int32_t u, int index)
 {
     for (int i = 0; i < n; ++i)
-        if (at[i] == index) return 1;
+        if (at[i] == index && who[i] == u) return 1;
     return 0;
+}
+
+/* The signed-in users (the app's own user when the list cannot be read). */
+static int users_now(int32_t out[USERS])
+{
+    int32_t list[4] = {-1, -1, -1, -1};
+    int n = 0;
+    if (sceUserServiceGetLoginUserIdList(list) == 0)
+        for (int i = 0; i < 4; ++i)
+            if (list[i] != -1 && list[i] != 0) out[n++] = list[i];
+    if (n == 0 && user != -1) out[n++] = user;
+    return n;
 }
 
 /* Every second: the indices not open yet. A keyboard or mouse that comes later (plugged in, or the virtual one a
@@ -47,31 +68,37 @@ static void try_open(void)
     if (now < next_open_us) return;
     next_open_us = now + 1000000u;
     uint8_t param[8] = {0};
+    int32_t who[USERS];
+    const int users = users_now(who);
     if (ready_kb && kbs < KB_SLOTS) {
         const int before = kbs;
-        for (int i = 0; i < 12 && kbs < KB_SLOTS; ++i) {
-            if (held_at(kb_at, kbs, i)) continue;
-            const int32_t h = sceKeyboardOpen(user, 0, i, param);
-            if (h >= 0) {
-                kb_at[kbs] = i;
-                kb_live[kbs] = 0;
-                kb[kbs++] = h;
+        for (int u = 0; u < users; ++u)
+            for (int i = 0; i < KB_INDICES && kbs < KB_SLOTS; ++i) {
+                if (held_at(kb_at, kb_user, kbs, who[u], i)) continue;
+                const int32_t h = sceKeyboardOpen(who[u], 0, i, param);
+                if (h >= 0) {
+                    kb_at[kbs] = i;
+                    kb_user[kbs] = who[u];
+                    kb_live[kbs] = 0;
+                    kb[kbs++] = h;
+                }
             }
-        }
-        if (kbs != before) log_line("kbm: %d keyboard(s) open", kbs);
+        if (kbs != before) log_line("kbm: %d keyboard(s) open for %d user(s)", kbs, users);
     }
     if (ready_mouse && mice < MOUSE_SLOTS) {
         const int before = mice;
-        for (int i = 0; i < 8 && mice < MOUSE_SLOTS; ++i) {
-            if (held_at(mouse_at, mice, i)) continue;
-            const int32_t h = sceMouseOpen(user, 0, i, param);
-            if (h >= 0) {
-                mouse_at[mice] = i;
-                mouse_live[mice] = 0;
-                mouse[mice++] = h;
+        for (int u = 0; u < users; ++u)
+            for (int i = 0; i < MOUSE_INDICES && mice < MOUSE_SLOTS; ++i) {
+                if (held_at(mouse_at, mouse_user, mice, who[u], i)) continue;
+                const int32_t h = sceMouseOpen(who[u], 0, i, param);
+                if (h >= 0) {
+                    mouse_at[mice] = i;
+                    mouse_user[mice] = who[u];
+                    mouse_live[mice] = 0;
+                    mouse[mice++] = h;
+                }
             }
-        }
-        if (mice != before) log_line("kbm: %d mouse/mice open", mice);
+        if (mice != before) log_line("kbm: %d mouse/mice open for %d user(s)", mice, users);
     }
 }
 
@@ -143,6 +170,17 @@ void kbm_poll(kbm_events_t *out)
     out->buttons = mouse_held;
     if (!ready_kb && !ready_mouse) return;
     try_open();
+    if (now_us() >= next_summary_us) {
+        next_summary_us = now_us() + 10000000u;
+        char line[512];
+        int at = 0, any = 0;
+        for (int i = 0; i < kbs && at < 440; ++i) {
+            any |= kb_conn[i] != 0;
+            at += snprintf(line + at, sizeof line - (size_t)at, " [%x/%d %u/%u]", (unsigned)kb_user[i], kb_at[i], kb_reads[i], kb_conn[i]);
+            kb_reads[i] = kb_conn[i] = 0;
+        }
+        if (kbs && any) log_line("kbm: keyboards user/index reads/connected:%s", line);
+    }
     static uint8_t records[64 * KB_RECORD];
     for (int i = 0; i < kbs; ++i) {
         const int n = sceKeyboardRead(kb[i], records, 16);
@@ -154,12 +192,15 @@ void kbm_poll(kbm_events_t *out)
             --kbs;
             kb[i] = kb[kbs];
             kb_at[i] = kb_at[kbs];
+            kb_user[i] = kb_user[kbs];
             kb_live[i] = kb_live[kbs];
             --i;
             continue;
         }
+        kb_reads[i] += (uint32_t)n;
         for (int r = 0; r < n; ++r) {
             const uint8_t *rec = records + r * KB_RECORD;
+            if (rec[0x10]) ++kb_conn[i];
             /* An index with no keyboard behind it reads "not connected" all the time: that is no release of the
              * keys another index holds. Only a keyboard that was there and goes away releases them. */
             if (!rec[0x10]) {
@@ -185,6 +226,7 @@ void kbm_poll(kbm_events_t *out)
             --mice;
             mouse[i] = mouse[mice];
             mouse_at[i] = mouse_at[mice];
+            mouse_user[i] = mouse_user[mice];
             mouse_live[i] = mouse_live[mice];
             --i;
             if (mouse_held) out->mouse_changed = 1;

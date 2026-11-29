@@ -20,6 +20,8 @@ enum {
 	MSG_KEY = 0x08,
 	MSG_MOUSE = 0x09,
 	MSG_MIC = 0x0a,
+	/* u8 intercepted: the title runs (every 250 ms); 1 while a system screen is over it (the pad says so). */
+	MSG_ALIVE = 0x0b,
 	/* Payload to title. */
 	MSG_UI_RECT = 0x81,
 	MSG_VIEW = 0x82,

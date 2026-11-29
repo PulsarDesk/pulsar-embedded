@@ -353,6 +353,13 @@ int32_t scePadSetAngularVelocityDeadbandState(int32_t handle, int32_t enable)
     return 0;
 }
 
+int32_t sceUserServiceGetLoginUserIdList(int32_t list[4])
+{
+    list[0] = 0x1001;
+    list[1] = list[2] = list[3] = -1;
+    return 0;
+}
+
 int32_t sceSysmoduleLoadModule(uint32_t id)
 {
     (void)id;

@@ -27,6 +27,8 @@ pub enum Event {
 	NeedKeyframe(u8),
 	/// The TV output's refresh id now (3 = 59.94 Hz, 13 = 119.88 Hz).
 	Refresh(u32),
+	/// The title runs (in front); `true` while a system screen is over it.
+	Alive(bool),
 	/// The TV output's size (`display: output WxH, refresh id N`).
 	Output(u32, u32, u32),
 	/// The title's scan-out buffers (`display: screen WxH`).
@@ -146,6 +148,7 @@ async fn connection(stream: TcpStream, current: Current, events: mpsc::Sender<Ev
 		let event = match kind {
 			kind::PAD => Pad::parse(&payload).map(Event::Pad),
 			kind::KEY if payload.len() >= 2 => Some(Event::Key(payload[0], payload[1] != 0)),
+			kind::ALIVE if !payload.is_empty() => Some(Event::Alive(payload[0] != 0)),
 			kind::MIC if payload.len() > 4 => {
 				let rate = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
 				Some(Event::Mic(rate, payload[4..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()))

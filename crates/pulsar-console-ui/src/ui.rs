@@ -80,6 +80,8 @@ pub(crate) struct Flow {
 	pub answered: Option<String>,
 	/// Focused button of the incoming request (0 = Deny).
 	pub incoming_focus: usize,
+	/// The request on screen and when it showed: unanswered for INCOMING_SECS, it is denied (as on the desktop).
+	pub incoming_since: Option<(String, u64)>,
 	/// Focused button of the two-factor sheet (0 = Cancel, 1 = Enter code).
 	pub totp_focus: usize,
 	/// The focus of an update / relay notice is on "Later" (it starts on the action, as the console does).
@@ -199,6 +201,9 @@ pub(crate) enum Hit {
 	/// A dialog's card where nothing else is: takes the pointer, does nothing.
 	Panel,
 }
+
+/// An Allow / Deny request denies itself after this long unanswered (the desktop app does the same).
+pub(crate) const INCOMING_SECS: u64 = 30;
 
 /// The pointer is hidden after this long without a move.
 const POINTER_SHOW_MS: u64 = 6000;
@@ -425,6 +430,7 @@ impl Ui {
 			}
 		}
 		self.home_tick();
+		self.incoming_tick();
 		self.update_tick();
 		self.events = events;
 	}
@@ -554,6 +560,14 @@ impl Ui {
 			if self.raw_incoming() != Some(done.as_str()) {
 				self.flow.answered = None;
 			}
+		}
+		// A new request starts its countdown; none: no countdown.
+		match self.incoming().map(str::to_string) {
+			Some(peer) if self.flow.incoming_since.as_ref().map(|s| &s.0) != Some(&peer) => {
+				self.flow.incoming_since = Some((peer, self.now));
+			}
+			Some(_) => {}
+			None => self.flow.incoming_since = None,
 		}
 		self.home_sync();
 	}
@@ -1133,6 +1147,23 @@ impl Ui {
 		)
 	}
 
+	/// Seconds left before the request on screen denies itself.
+	pub(crate) fn incoming_secs_left(&self) -> u64 {
+		let since = self.flow.incoming_since.as_ref().map_or(self.now, |s| s.1);
+		INCOMING_SECS.saturating_sub(self.now.saturating_sub(since) / 1000)
+	}
+
+	/// An unanswered request is denied when its countdown runs out (like the desktop's Allow / Deny window).
+	fn incoming_tick(&mut self) {
+		let Some(peer) = self.incoming().map(str::to_string) else { return };
+		if self.flow.incoming_since.is_some() && self.incoming_secs_left() == 0 {
+			self.flow.answered = Some(peer);
+			self.flow.incoming_focus = 0;
+			self.flow.incoming_since = None;
+			self.act(Action::DenyIncoming);
+		}
+	}
+
 	/// A device waiting for Allow / Deny that was not answered yet.
 	pub(crate) fn incoming(&self) -> Option<&str> {
 		let peer = self.raw_incoming()?;
@@ -1170,6 +1201,7 @@ impl Ui {
 	/// nothing to upload. In [`ViewMode::StreamOnly`] nothing is drawn.
 	pub fn render(&mut self, fb: &mut [u8], now_ms: u64) -> Vec<Rect> {
 		self.now = now_ms;
+		self.incoming_tick();
 		self.touched = false;
 		if fb.len() < (WIDTH * HEIGHT * 4) as usize {
 			return Vec::new();

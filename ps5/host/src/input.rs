@@ -314,6 +314,20 @@ impl InputSink for Ps5Input {
 			}
 			return;
 		}
+		// The Pulsar app is in front with its menus: the key goes to them, not to the virtual keyboard (remote_ui).
+		if let InputEvent::Key { code, down } = *ev {
+			if crate::remote_ui::takes_keys() {
+				let usage = match ps5_input::keymap::evdev_to_hid(code) {
+					Some(ps5_input::keymap::Key::Usage(u)) => Some(u),
+					Some(ps5_input::keymap::Key::Modifier(bit)) => Some(0xE0 + bit.trailing_zeros() as u8),
+					None => None,
+				};
+				if let Some(u) = usage {
+					crate::remote_ui::push(u, down);
+				}
+				return;
+			}
+		}
 		match self.mapper.apply(ev) {
 			Action::None => {}
 			Action::Pad { slot, state } => {

@@ -25,6 +25,7 @@ pub mod hevc_refs;
 pub mod logging;
 pub mod opus;
 pub mod protocol;
+pub mod remote_ui;
 pub mod sps;
 pub mod terminal;
 pub mod update;

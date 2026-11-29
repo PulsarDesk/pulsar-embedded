@@ -123,6 +123,8 @@ static int xnewest_valid[PANES], xheld_valid[PANES];
 static pad_t xpad[PANES] = {{.handle = -1}, {.handle = -1}, {.handle = -1}, {.handle = -1}};
 
 static atomic_int connected, leaving;
+/* The pad's last sample said a system screen has the input (control center, another app over this one). */
+static atomic_int pad_intercepted;
 
 /* The system's splash screen stays up until the app's own first picture (or a wait the user should see). */
 static int splash_up = 1;
@@ -603,6 +605,7 @@ static void *pad_thread(void *unused)
 		if (scePadReadState(pad.handle, read.bytes) != 0) continue;
 		const ScePadData *s = &read.sample;
 		const int usable = s->connected && !(s->buttons & SCE_PAD_INTERCEPTED);
+		atomic_store(&pad_intercepted, s->connected && (s->buttons & SCE_PAD_INTERCEPTED) != 0);
 		memset(now, 0, sizeof now);
 		now[1] = (uint8_t)(s->connected != 0);
 		put32(now + 4, usable ? s->buttons : s->buttons & SCE_PAD_INTERCEPTED);
@@ -1160,7 +1163,7 @@ int main(int argc, char **argv)
 	draw_waiting("Starting the Pulsar service ...", NULL);
 	log_line("first frame (the system splash stays until the app's first picture)");
 
-	uint64_t next_log_us = 0;
+	uint64_t next_log_us = 0, next_alive_us = 0;
 	/* Since the last log line: pictures shown, time in the colour conversion, time waiting for the flip. */
 	uint32_t shown_count = 0, queued_max = 0;
 	uint64_t convert_total_us = 0, flip_total_us = 0;
@@ -1385,6 +1388,12 @@ int main(int argc, char **argv)
 			}
 		}
 		const uint64_t t = now_us();
+		/* The payload hands a remote client's keys to the menus while this says the app is in front. */
+		if (t >= next_alive_us && atomic_load(&connected)) {
+			next_alive_us = t + 250000u;
+			const uint8_t alive[1] = {(uint8_t)atomic_load(&pad_intercepted)};
+			link_send(MSG_ALIVE, alive, sizeof alive);
+		}
 		if (t >= next_log_us) {
 			next_log_us = t + 10000000u;
 			const display_info_t *info = display_info();

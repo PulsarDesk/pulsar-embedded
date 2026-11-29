@@ -650,8 +650,13 @@ impl Ui {
 			let pair = self.incoming_pair();
 			let labels: &[(&str, Btn)] = if pair { &PAIR_LABELS } else { &INCOMING_LABELS };
 			let sel = self.flow.incoming_focus.min(labels.len() - 1);
-			let buttons: Vec<(String, Btn)> =
-				labels.iter().map(|(t, b)| (tr(l, t).to_string(), *b)).collect();
+			let left = self.incoming_secs_left();
+			// Deny shows its countdown, as on the desktop: "Deny (30)".
+			let buttons: Vec<(String, Btn)> = labels
+				.iter()
+				.enumerate()
+				.map(|(i, (t, b))| (if i == 0 { format!("{} ({left})", tr(l, t)) } else { tr(l, t).to_string() }, *b))
+				.collect();
 			let (title, body) = if pair {
 				(
 					trf(l, "Pair with {}?", &[peer]),

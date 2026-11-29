@@ -1704,3 +1704,27 @@ fn the_quit_button_asks_and_can_stop_hosting_too() {
 	rig.press(buttons::CROSS);
 	assert_eq!(rig.take(), vec![Action::Exit { stop_host: true }]);
 }
+
+#[test]
+fn an_unanswered_request_denies_itself_after_30_seconds() {
+	let mut rig = Rig::new(busy_state());
+	rig.set(|s| {
+		s.host = HostState::Running {
+			id: Some(String::from("482915736")),
+			name: String::from("Living Room PS5"),
+			relay_ok: true,
+			session: None,
+			otp: None,
+			incoming: Some(String::from("Phone")),
+			incoming_pair: false,
+			address: None,
+		}
+	});
+	assert_eq!(rig.ui.screen(), Screen::Incoming);
+	rig.wait(29_000);
+	assert!(rig.take().is_empty(), "not yet");
+	assert_eq!(rig.ui.screen(), Screen::Incoming);
+	rig.wait(1_500);
+	assert_eq!(rig.take(), vec![Action::DenyIncoming]);
+	assert_eq!(rig.ui.screen(), Screen::Home);
+}

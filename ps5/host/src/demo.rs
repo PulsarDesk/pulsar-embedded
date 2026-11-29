@@ -152,7 +152,7 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>) {
 				}
 			}
 			Event::NeedKeyframe(_) => log!("demo: the title asks for a keyframe"),
-			Event::Key(..) | Event::Mouse { .. } | Event::Mic(..) | Event::Refresh(_) | Event::Output(..) | Event::Screen(..) => {}
+			Event::Key(..) | Event::Mouse { .. } | Event::Mic(..) | Event::Refresh(_) | Event::Output(..) | Event::Screen(..) | Event::Alive(_) => {}
 			Event::Disconnected => {
 				if let Some(t) = task.take() {
 					t.abort();

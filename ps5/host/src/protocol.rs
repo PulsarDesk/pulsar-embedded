@@ -28,6 +28,9 @@ pub mod kind {
 	pub const MOUSE: u8 = 0x09;
 	/// `u32 rate`, then s16 mono samples: the controller's microphone (only while MIC_ON said on).
 	pub const MIC: u8 = 0x0a;
+	/// `u8 intercepted`: the title runs (every 250 ms; nothing while it is suspended behind a game), 1 while a
+	/// system screen is over it.
+	pub const ALIVE: u8 = 0x0b;
 	// Payload → title.
 	pub const UI_RECT: u8 = 0x81;
 	pub const VIEW: u8 = 0x82;

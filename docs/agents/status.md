@@ -22,3 +22,13 @@ Public summary. The detailed work log (with test machines and addresses) is kept
 ## Known limits
 
 See the README's "Known limitations".
+
+## 2026-11-29: remote keys in the app's menus, Allow / Deny countdown
+
+- The virtual keyboard the host makes for a remote client does not reach the Pulsar app (measured: the app's
+  keyboard handles for every signed-in user read only "not connected" records while the client typed). The app now
+  sends `MSG_ALIVE` (0x0b) every 250 ms; while it is in front (alive, no system screen over it) and not streaming,
+  the host hands the client's keys to the menus (`ps5/host/src/remote_ui.rs`) instead of the virtual keyboard.
+  Verified on the console: arrows and Esc from a test client answered an Allow / Deny prompt.
+- The app opens keyboards and mice for every signed-in user, not only its own (`app/src/kbm.c`).
+- Allow / Deny denies itself after 30 s, with the countdown on Deny ("Deny (30)"), as in the desktop app.
