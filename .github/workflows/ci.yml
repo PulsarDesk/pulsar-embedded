@@ -93,11 +93,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend): only 4.1.3 is left, through pulsar-core's spake2
+      # 0.4 (no release on curve25519-dalek 5.1 yet). That backend is picked at run time on AVX-512 IFMA CPUs
+      # only; the PS5's Zen 2 has no AVX-512. Our own Ed25519 (the updater) is on the patched 5.1. Drop the
+      # ignore when spake2 moves to 5.x.
       - name: cargo audit (workspace)
-        run: cargo audit
-      - name: cargo audit (ps5 workspace)
+        run: cargo audit --ignore RUSTSEC-2026-0620
+      - name: cargo audit (ps5 workspace, same ignore)
         working-directory: ps5
-        run: cargo audit
+        run: cargo audit --ignore RUSTSEC-2026-0620
 
       - name: Stop the whole run (a job failed)
         if: failure()
