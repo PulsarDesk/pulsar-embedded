@@ -208,6 +208,8 @@ struct Streams {
 	info: Option<StreamInfo>,
 	/// Watching another session's stream (BusyPolicy::Share).
 	watching: bool,
+	/// Woken when the owner this session watches leaves (see `Watcher::promote`).
+	promote: Arc<tokio::sync::Notify>,
 	/// This host's name and picture went to the client (once, with its first stream, as the desktop host does).
 	introduced: bool,
 }
@@ -248,6 +250,7 @@ impl Streams {
 			kbps: 0,
 			info: None,
 			watching: false,
+			promote: Arc::new(tokio::sync::Notify::new()),
 			introduced: false,
 		}
 	}
@@ -408,6 +411,7 @@ impl Streams {
 			crate::host::Watcher {
 				video: self.video_tx.clone().expect("forwarders started"),
 				audio: self.audio_tx.clone().expect("forwarders started"),
+				promote: self.promote.clone(),
 			},
 		);
 		// Its keyframe requests and loss reports go to the shared encoder; its pacer runs at the owner's rate.
@@ -632,18 +636,41 @@ impl Streams {
 		}
 		// Last: the next owner may open the encoder now.
 		self.guard = None;
+		// A device that watched takes the stream over (the oldest session first), instead of being left
+		// without a picture until it asks again.
+		if was_owner {
+			let next = host.watchers.lock().unwrap().iter().min_by_key(|(sid, _)| **sid).map(|(sid, w)| (*sid, w.promote.clone()));
+			if let Some((sid, promote)) = next {
+				tracing::info!(session = sid, "the owner left: a watching device takes the stream over");
+				promote.notify_one();
+			}
+		}
 	}
 }
 
 async fn manage_streams(host: Arc<HostShared>, ctx: Arc<Ctx>, mut requests: mpsc::UnboundedReceiver<StreamReq>) {
 	let mut streams = Streams::new();
-	while let Some(mut req) = requests.recv().await {
-		// Only the newest queued request matters (a controller's steps can pile up behind a
-		// slow capture open).
-		while let Ok(newer) = requests.try_recv() {
-			req = newer;
+	let promote = streams.promote.clone();
+	// The client's last request: asked again when the owner this session watches leaves.
+	let mut last: Option<StreamReq> = None;
+	loop {
+		tokio::select! {
+			next = requests.recv() => {
+				let Some(mut req) = next else { break };
+				// Only the newest queued request matters (a controller's steps can pile up behind a
+				// slow capture open).
+				while let Ok(newer) = requests.try_recv() {
+					req = newer;
+				}
+				last = Some(req.clone());
+				streams.apply(&host, &ctx, req).await;
+			}
+			_ = promote.notified() => {
+				if let (true, Some(req)) = (streams.watching, last.clone()) {
+					streams.apply(&host, &ctx, req).await;
+				}
+			}
 		}
-		streams.apply(&host, &ctx, req).await;
 	}
 	streams.shutdown(&host, &ctx).await;
 }

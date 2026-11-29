@@ -67,6 +67,8 @@ pub(crate) struct LiveStream {
 pub(crate) struct Watcher {
 	pub video: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 	pub audio: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+	/// Woken when the owner leaves: this session asks for its stream again and becomes the owner.
+	pub promote: Arc<tokio::sync::Notify>,
 }
 
 /// The host's games for a client's game list (`ListGames`) and its `Launch`.

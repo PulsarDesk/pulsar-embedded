@@ -865,6 +865,32 @@ async fn the_takeover_policy_lets_the_newcomer_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_takes_the_stream_over_when_the_owner_leaves() {
+	let mut o = RigOptions::new(Codec::H265);
+	o.busy = BusyPolicy::Share;
+	let Some(rig) = rig(o).await else { return };
+	let a = Rec::default();
+	let client_a = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(a.clone())).await.unwrap();
+	until("A streams", Duration::from_secs(10), || a.frames() >= 20).await;
+	let b = Rec::default();
+	// A fixed bitrate: no adaptive step re-asks for the stream, so only the host's hand-over can bring it back
+	// (the Android app, for one, does not ask again by itself).
+	let mut pb = rig.params();
+	pb.bitrate_kbps = 8000;
+	let client_b = Client::connect(&rig.client_config("b.key"), pb, Box::new(b.clone())).await.unwrap();
+	until("B watches", Duration::from_secs(10), || b.frames() >= 20).await;
+	// The owner leaves: B keeps getting pictures (its own capture now) and gets the controls.
+	client_a.disconnect().await;
+	let before = b.frames();
+	until("B streams on its own", Duration::from_secs(3), || b.frames() >= before + 60).await;
+	assert_eq!(rig.log.opens.load(Ordering::SeqCst), 2, "B opened the capture again");
+	client_b.send_input(InputEvent::Key { code: 9, down: true });
+	until("B's key arrives", Duration::from_secs(3), || !rig.input.events.lock().unwrap().is_empty()).await;
+	client_b.disconnect().await;
+	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_share_policy_lets_many_devices_watch_one_encode() {
 	let mut o = RigOptions::new(Codec::H265);
 	o.busy = BusyPolicy::Share;
