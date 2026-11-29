@@ -25,14 +25,8 @@ png = "0.18"
 jpeg-encoder = "0.7"
 # The pictures hosts send of themselves (PNG or JPEG).
 jpeg-decoder = { version = "0.3", default-features = false }
-# Updates from the GitHub releases of PulsarDesk/pulsar-embedded: HTTPS (rustls, bundled roots), the release's
-# minisign signature (Ed25519 over BLAKE2b-512, as the Tauri signer writes it) and each file's SHA-256.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
-ed25519-dalek = { version = "3", default-features = false }
-blake2 = "0.10"
-sha2 = "0.10"
-base64 = "0.22"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+# In-app updates: the releases of PulsarDesk/pulsar-embedded, checked and installed (shared with pulsar-app.elf).
+pulsar-release = { path = "../release" }
 
 # The console's half: capture, virtual controllers, the host engine on them.
 [target.'cfg(target_os = "freebsd")'.dependencies]

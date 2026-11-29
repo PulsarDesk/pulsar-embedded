@@ -2,7 +2,7 @@
 # target with ps5sys/build-elf.sh; they compile to empty shells on other systems.
 [workspace]
 resolver = "2"
-members = ["avcap", "captest", "host", "inputtest", "sim"]
+members = ["avcap", "captest", "host", "inputtest", "installer", "release", "sim"]
 
 [workspace.package]
 version = "0.1.0"

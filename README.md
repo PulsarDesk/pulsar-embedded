@@ -79,6 +79,13 @@ versions in that range should work but have not been tried; a short
 You need a jailbroken PS5 with an **ELF loader** listening on port 9021 and a homebrew title loader that registers
 folders under `/data/homebrew/` (for example **ShadowMountPlus**).
 
+**Easiest:** send **`pulsar-app.elf`** from the [latest release](https://github.com/PulsarDesk/pulsar-embedded/releases/latest)
+to the ELF loader (port 9021). It downloads the latest signed release, checks it, puts the app in
+`/data/homebrew/PPSA78572` and asks ShadowMountPlus (1.7beta8 or later, with its API on) to register it. A
+notification says when Pulsar is ready in the Media row. It writes nothing outside `/data`.
+
+**By hand:**
+
 1. Download `pulsar-ps5-v<version>.zip` from the [latest release](https://github.com/PulsarDesk/pulsar-embedded/releases/latest).
 2. Copy the folder `PPSA78572` to `/data/homebrew/PPSA78572` on the console (FTP, a USB drive, or a file manager
    payload) and let your title loader register it.

@@ -1745,6 +1745,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsar-app-installer"
+version = "0.1.0"
+dependencies = [
+ "pulsar-release",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "pulsar-client-engine"
 version = "0.1.0"
 dependencies = [
@@ -1841,9 +1850,6 @@ dependencies = [
 name = "pulsar-ps5-host"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "blake2",
- "ed25519-dalek",
  "jpeg-decoder",
  "jpeg-encoder",
  "png 0.18.1",
@@ -1853,13 +1859,11 @@ dependencies = [
  "pulsar-console-ui",
  "pulsar-host-engine",
  "pulsar-relay",
+ "pulsar-release",
  "pulsar-rtp",
  "rand",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
- "ureq",
- "zip",
 ]
 
 [[package]]
@@ -1891,6 +1895,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pulsar-release"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake2",
+ "ed25519-dalek",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
+ "zip",
 ]
 
 [[package]]

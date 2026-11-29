@@ -6,6 +6,7 @@
 # <version> is x.y.z (semantic-release's next version). Writes into <out-dir>:
 #   pulsar-ps5-v<version>.zip   the application folder PPSA78572/ (eboot.bin, sce_sys/, sce_module/, payloads/host.elf …)
 #   host.elf                    the payload alone (send it to an ELF loader to host without the app)
+#   pulsar-app.elf              installs the app from one payload (downloads the latest signed release)
 #   app/<asset name>            every file of the application folder as its own asset, for the in-app updater
 #                               (make-update.py lists them in update.json; the names are the paths with / -> __)
 #
@@ -41,6 +42,7 @@ PULSAR_BUILD_ID="$(date +%s)"
 export PULSAR_BUILD_ID
 opus="$HOME/.cache/pulsar-ps5-opus/libopus-ps5.a"
 (cd "$repo" && bash ps5sys/build-elf.sh ps5/host ps5/host/out/host.elf -lSceUserService "$opus")
+(cd "$repo" && bash ps5sys/build-elf.sh ps5/installer ps5/installer/out/pulsar-app.elf)
 mkdir -p "$repo/app/payloads"
 cp "$repo/ps5/host/out/host.elf" "$repo/app/payloads/host.elf"
 
@@ -52,6 +54,7 @@ folder="$repo/app/out/$title"
 
 # Assets.
 cp "$repo/ps5/host/out/host.elf" "$out/host.elf"
+cp "$repo/ps5/installer/out/pulsar-app.elf" "$out/pulsar-app.elf"
 (cd "$repo/app/out" && zip -qr "$out/pulsar-ps5-v$version.zip" "$title")
 mkdir -p "$out/app"
 (cd "$folder" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r rel; do

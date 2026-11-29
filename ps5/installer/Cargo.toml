@@ -1,0 +1,16 @@
+[package]
+name = "pulsar-app-installer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "pulsar-app.elf: installs the Pulsar app on a jailbroken PS5 from one payload (latest signed release)."
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pulsar-release = { path = "../release" }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+serde_json = "1"

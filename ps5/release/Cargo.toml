@@ -1,0 +1,19 @@
+[package]
+name = "pulsar-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Releases of PulsarDesk/pulsar-embedded: the latest one, its signature and installing the app from it."
+publish = false
+
+[dependencies]
+serde_json = "1"
+# HTTPS (rustls, bundled roots), the release's minisign signature (Ed25519 over BLAKE2b-512, as the Tauri signer
+# writes it) and each file's SHA-256; the app archive is a zip.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+ed25519-dalek = { version = "3", default-features = false }
+blake2 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }

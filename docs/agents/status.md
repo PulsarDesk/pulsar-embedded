@@ -32,3 +32,13 @@ See the README's "Known limitations".
   Verified on the console: arrows and Esc from a test client answered an Allow / Deny prompt.
 - The app opens keyboards and mice for every signed-in user, not only its own (`app/src/kbm.c`).
 - Allow / Deny denies itself after 30 s, with the countdown on Deny ("Deny (30)"), as in the desktop app.
+
+## 2026-11-29: pulsar-app.elf (install from one payload)
+
+- `ps5/release` (`pulsar-release`): the latest release (its own `releases/latest/download/update.json` + `.sig`,
+  not the GitHub API, which answers 403 after 60 requests an hour per address), its signature, installing the app
+  folder. Used by the host's in-app updater and by `ps5/installer`.
+- `pulsar-app.elf` (`ps5/installer`): installs the latest signed release into `/data/homebrew/PPSA78572` and asks
+  ShadowMountPlus to scan (`POST http://127.0.0.1:10101/api/v1/scan`, 1.7beta8+). Nothing outside `/data`.
+  Verified: the scan call answers from a payload on 13.60; download, signature and extraction of v0.2.1 into an
+  empty folder (live test). A first install on a console without the app has not been run yet.
