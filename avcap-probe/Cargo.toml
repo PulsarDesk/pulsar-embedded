@@ -1,0 +1,20 @@
+[package]
+name = "pulsar-ps5-avcap-probe"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Measures the PS5 hardware capture/encoder (Avcap2) from Rust through ProsperoSunshine's
+# capture layer (GPL-3.0-only, linked as C): fps, capture→read latency, IDR request, live
+# bitrate change, Avcap2's own Opus audio. Dumps the elementary streams to /data/pulsar-ps5.
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

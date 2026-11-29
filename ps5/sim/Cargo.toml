@@ -1,0 +1,14 @@
+[package]
+name = "pulsar-ps5-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PC simulator for the PS5 app: the payload's brain on one side, a scripted stand-in for the title on the other."
+publish = false
+
+[dependencies]
+pulsar-ps5-host = { path = "../host" }
+pulsar-console-ui = { path = "../../crates/pulsar-console-ui" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+png = "0.17"

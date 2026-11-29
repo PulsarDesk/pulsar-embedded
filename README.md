@@ -1,0 +1,138 @@
+<h1 align="center">Pulsar Embedded</h1>
+
+<h3 align="center">Pulsar remote desktop and game streaming on game consoles and TVs.</h3>
+
+<p align="center">
+  Today: a jailbroken <b>PlayStation 5</b>, as a client and as a host. TV ports are planned.
+</p>
+
+<p align="center">
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/releases/latest"><img src="https://img.shields.io/badge/PS5-Download-5B57E0?style=for-the-badge&logo=playstation&logoColor=white" alt="Download for PS5"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/releases"><img src="https://img.shields.io/github/v/release/PulsarDesk/pulsar-embedded?include_prereleases&style=flat-square&color=5B57E0&label=version" alt="Version"></a>
+  <a href="https://github.com/PulsarDesk/pulsar-embedded/actions"><img src="https://img.shields.io/github/actions/workflow/status/PulsarDesk/pulsar-embedded/release.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3%2B-5B57E0?style=flat-square" alt="License: GPLv3+"></a>
+</p>
+
+Part of [Pulsar](https://pulsardesk.com), the free, open-source TeamViewer / Parsec alternative: no account, no
+subscription, no tracking. It talks to [Pulsar Desktop](https://github.com/PulsarDesk/pulsar-desktop) (Windows,
+macOS, Linux), [Pulsar Mobile](https://github.com/PulsarDesk/pulsar-mobile) and other consoles running this.
+
+> [!IMPORTANT]
+> Homebrew for a **jailbroken** PS5. Not affiliated with, endorsed or supported by Sony Interactive Entertainment.
+> It never changes the console's system software.
+
+## 🎮 What you get
+
+Two parts that share one program:
+
+- **The Pulsar app** (title `PPSA78572`, in the home screen's Media row): connect to your PC or another device and
+  play its stream on the TV, and see and control this console's own host (ID, one-time password, who is
+  connected, access settings). It starts the payload itself.
+- **`host.elf`**, a payload for any ELF loader: shares this PS5's screen, game sound and controller input with
+  Pulsar on a PC, phone or another console. Works without the app.
+
+**As a client (playing a PC on the TV):**
+
+- HEVC / H.264 from the console's hardware decoder, 1080p at 60 or 120 Hz, 1440p and 4K streams with AMD FSR 1
+  upscaling on the console's GPU, 10-bit HDR10 from hosts that send it.
+- Split screen: two or four streams at once (side by side, stacked, 2x2), each with its own settings.
+- Your DualSense goes to the host as a real DualSense where the host supports it (touchpad, motion, adaptive
+  triggers, haptics); USB keyboard and mouse work too.
+- Uncompressed or Opus audio, live stream settings, chat, clipboard text, the host's games list, saved devices,
+  favourites, pairing.
+- English, Türkçe, Русский, Қазақша.
+
+**As a host (playing the PS5 from elsewhere):**
+
+- The console's hardware encoder (HEVC / H.264, up to 60 fps), game sound, virtual DualSense / keyboard / mouse.
+- One-time password, fixed password, Allow / Deny, pairing, unattended access, two-factor codes.
+- Several devices can watch the same stream; the first one plays.
+
+## 📥 Install
+
+**Supported firmware:** 11.00 – 13.99 (the capture record layouts are known there). **Tested:** 13.60 only. Other
+versions in that range should work but have not been tried; a short
+[issue](https://github.com/PulsarDesk/pulsar-embedded/issues) with your result helps.
+
+You need a jailbroken PS5 with an **ELF loader** listening on port 9021 and a homebrew title loader that registers
+folders under `/data/homebrew/` (for example **ShadowMountPlus**).
+
+1. Download `pulsar-ps5-v<version>.zip` from the [latest release](https://github.com/PulsarDesk/pulsar-embedded/releases/latest).
+2. Copy the folder `PPSA78572` to `/data/homebrew/PPSA78572` on the console (FTP, a USB drive, or a file manager
+   payload) and let your title loader register it.
+3. Open **Pulsar** from the home screen (Media row). It starts `host.elf` itself through the ELF loader.
+
+**Host only:** send `host.elf` from the release to the ELF loader (port 9021) with any payload sender. A
+notification shows the console's 9-digit ID and a one-time password; type both into Pulsar on the other device.
+
+**Updates:** the app checks this repository's GitHub releases and offers new versions (About › Version). Every
+release file is signed; the console verifies the signature before it installs anything and refuses unsigned or
+altered files. A running stream or connected device is cut off while it installs.
+
+Settings, keys and logs live in `/data/pulsar-ps5/` on the console (`config.json`, `app.json`, `host.log`,
+`app.log`).
+
+## ⚠️ Known limitations
+
+- **PS5 as a host: at most 60 fps.** That is the console's encoder; lifting it would mean changing the system
+  software, which this project does not do.
+- With the TV at 120 Hz the console refuses captures above 1080p, so the PS5 host streams 1080p then.
+- No HDR from the PS5 host (HDR streams from PCs to the PS5 work).
+- A second device connected to the PS5 host only watches; it cannot be player 2 yet.
+- The keyboard's **Windows key** opens the PS5 control center (its Home button leads to the home screen); no key
+  opens the home screen directly.
+- The PS5's own screens and browser ignore the mouse (the system only takes the controller there).
+- While the Pulsar app is in front, the system suspends a running game behind it: to play a game remotely, have
+  the game in front.
+- Split screen has been checked by logs and screenshots, not yet by eye on a TV.
+
+## 🛠️ Building from source
+
+Linux or WSL, no root. You need the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk) (`~/ps5-payload-sdk`
+or `PS5_PAYLOAD_SDK`), Rust nightly with `rust-src`, Clang + lld (LLVM 18 or newer; `LLVM_CONFIG` points at its
+`llvm-config`) and, for the app's one-time tool set-up, a
+[ProsperoLight](https://github.com/LedyBacer/ProsperoLight) checkout (`PROSPEROLIGHT_SRC`; only its native
+packaging tools are used, checked against pinned digests).
+
+```bash
+bash ps5sys/build-opus.sh                                    # once: libopus for the payload
+bash ps5sys/build-elf.sh ps5/host ps5/host/out/host.elf \
+     -lSceUserService ~/.cache/pulsar-ps5-opus/libopus-ps5.a  # the payload -> host.elf
+mkdir -p app/payloads && cp ps5/host/out/host.elf app/payloads/
+bash app/tools/setup.sh                                      # once: the title's packaging tools
+(cd app && bash build.sh)                                    # the app -> app/out/PPSA78572/
+```
+
+PC-side tests (any OS): `cargo test --workspace` here (engines, RTP, UI) and `cargo test -p pulsar-ps5-host` in
+`ps5/`. `ps5/sim` runs the app's logic on a PC against a scripted stand-in for the title.
+
+More: [app/README.md](app/README.md) (the title's build), [docs/agents/rust-on-ps5.md](docs/agents/rust-on-ps5.md)
+(Rust on the PS5), [docs/spec/](docs/spec/) (what each part was written from).
+
+### Layout
+
+| Path | What |
+| --- | --- |
+| `ps5/host` | The payload: host backends, the app's logic, the link to the title |
+| `ps5/avcap` | The console's capture and hardware encoder |
+| `crates/pulsar-host-engine`, `crates/pulsar-client-engine` | Portable Pulsar host and client on `pulsar-core` |
+| `crates/pulsar-console-ui` | The app's interface (software renderer) |
+| `crates/ps5-input` | Virtual DualSense / keyboard / mouse on the console |
+| `crates/pulsar-rtp` | RTP packetizing, reordering, repair helpers |
+| `app/` | The title: a thin C terminal (screen, decoder, audio, controller) and its build |
+| `ps5sys/` | Rust-on-PS5 target, libc shims, build scripts |
+| `docs/spec/` | Interface specs the code was written from |
+
+## 🧼 Clean-room note
+
+All code here is written for this project from the specs in `docs/spec/`. Other PS5 homebrew projects
+(ProsperoLight, ProsperoSunshine, ps5upload) were read for facts about the console's interfaces only; no code was
+copied. The app's packaging step runs ProsperoLight's GPL-licensed native tools, pinned by digest.
+
+## 📜 License
+
+[GPL-3.0-or-later](LICENSE). Third-party parts shipped in the app folder are listed in
+[app/LICENSES.md](app/LICENSES.md) and in the app (Settings › About › Open source licenses).

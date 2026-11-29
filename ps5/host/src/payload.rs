@@ -1,0 +1,894 @@
+//! The payload's life: one instance, the engine, what the user sees of it.
+
+use std::ffi::{c_char, CString};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pulsar_console_ui::{HostSession, HostState};
+use pulsar_host_engine::{Approval, ApprovalRequest, Approver, Backends, EventSink, Host, HostConfig, HostEvent, HostExtras};
+
+use crate::app::{HostControl, Options};
+
+use crate::input::Ps5Input;
+use crate::media::Ps5Media;
+
+const DIR: &str = "/data/pulsar-ps5";
+use crate::protocol::PORT;
+/// The first message of a newer payload: quit.
+const QUIT: [u8; 8] = [crate::protocol::kind::QUIT, 0, 0, 0, 0, 0, 0, 0];
+
+extern "C" {
+	fn pulsar_notify(msg: *const c_char);
+}
+
+fn notify(text: &str) {
+	let c = CString::new(text).unwrap_or_default();
+	// SAFETY: NUL-terminated; the C side copies it.
+	unsafe { pulsar_notify(c.as_ptr()) };
+}
+
+fn group(id: u32) -> String {
+	format!("{:03} {:03} {:03}", id / 1_000_000, id / 1000 % 1000, id % 1000)
+}
+
+/// The loopback port, taken over from an older instance if there is one.
+fn claim_port() -> Option<TcpListener> {
+	for attempt in 0..50 {
+		match TcpListener::bind(("127.0.0.1", PORT)) {
+			Ok(l) => return Some(l),
+			Err(e) => {
+				if attempt == 0 {
+					log!("another instance holds port {PORT} ({e}): asking it to quit");
+				}
+				if attempt % 10 == 0 {
+					if let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(500)) {
+						let _ = s.write_all(&QUIT);
+					}
+				}
+				std::thread::sleep(Duration::from_millis(100));
+			}
+		}
+	}
+	None
+}
+
+/// What other devices call this console: the `name` in `access.json` when the user put one there, else
+/// "<profile>'s PS5" after the profile in front (the console's first profile while nobody is signed in), else "PS5".
+/// Worked out at every start: nothing on the console lets the user type a name, so a saved one is never a choice.
+fn device_name() -> String {
+	let chosen = std::fs::read_to_string(format!("{DIR}/access.json"))
+		.ok()
+		.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+		.and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|n| n.trim().to_string()))
+		.filter(|n| !n.is_empty());
+	if let Some(name) = chosen {
+		return name;
+	}
+	let profile = ps5_input::user::default_user()
+		.and_then(|id| ps5_input::user::name(id).ok())
+		.map(|n| n.trim().to_string())
+		.filter(|n| !n.is_empty());
+	match profile {
+		Some(n) => format!("{n}'s PS5"),
+		None => "PS5".to_string(),
+	}
+}
+
+/// `access.json`: how a console without the app is told who may connect.
+fn apply_access(config: &mut HostConfig) {
+	let Ok(text) = std::fs::read_to_string(format!("{DIR}/access.json")) else { return };
+	let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+		log!("access.json is not valid JSON, ignored");
+		return;
+	};
+	if let Some(u) = v.get("unattended").and_then(|u| u.as_bool()) {
+		config.core.unattended_access = u;
+	}
+	if let Some(p) = v.get("password").and_then(|p| p.as_str()) {
+		config.core.connect_password = p.to_string();
+	}
+	log!("access.json: unattended {}, password {}", config.core.unattended_access, if config.core.connect_password.is_empty() { "none" } else { "set" });
+}
+
+/// What the events said last, for the app's home screen.
+#[derive(Default)]
+struct Status {
+	starting: bool,
+	running: bool,
+	id: Option<u32>,
+	relay_ok: bool,
+	otp: String,
+	session: Option<(u64, HostSession)>,
+	/// The devices that came while `session` streams: they watch the same stream (BusyPolicy::Share).
+	others: Vec<(u64, HostSession)>,
+	/// A device waiting for Allow / Deny (to connect, or to pair when the flag is set), and where
+	/// the answer goes.
+	incoming: Option<(String, bool, tokio::sync::oneshot::Sender<Approval>)>,
+	failed: Option<String>,
+	unattended: bool,
+	password: String,
+	name: String,
+	/// Relay credentials for the next start only (the relay then issues a key that is kept).
+	relay_creds: Option<(String, Option<String>)>,
+	/// The node's UDP port and this console's address on the local network (`ip:port` for the host card).
+	address: Option<String>,
+	/// The relay refused registration for want of a password: `Some(wrong)`.
+	relay_auth: Option<bool>,
+	/// The chat with the connected device, the files it sent and the ones coming in.
+	chat: Vec<pulsar_console_ui::ChatLine>,
+	received: Vec<String>,
+	files: crate::app::Incoming,
+	blocked: bool,
+}
+
+/// The installed games for a client's game list; a launch runs on its own thread (closing what is in front and
+/// waiting for it takes seconds).
+#[derive(Default)]
+struct Ps5Games {
+	library: crate::games::Library,
+}
+
+impl pulsar_host_engine::GameLibrary for Ps5Games {
+	fn list(&self) -> Vec<pulsar_client_engine::pulsar_core::GameInfo> {
+		let cards = self.library.cards();
+		log!("games: {} listed for a client", cards.len());
+		cards
+			.into_iter()
+			.map(|(id, title, image)| pulsar_client_engine::pulsar_core::GameInfo { id, title, kind: String::from("game"), image })
+			.collect()
+	}
+
+	fn launch(&self, id: &str) {
+		let id = id.to_string();
+		log!("games: a client starts {id}");
+		std::thread::spawn(move || crate::games::launch::launch(&id));
+	}
+}
+
+/// This console's address on the local network: the source address the system picks for a public destination
+/// (nothing is sent).
+fn local_ip() -> Option<std::net::IpAddr> {
+	let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+	sock.connect(("8.8.8.8", 80)).ok()?;
+	sock.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// The console's host: started and stopped by the app, or just running when there is no app.
+struct HostManager {
+	status: Arc<Mutex<Status>>,
+	host: Arc<Mutex<Option<Host>>>,
+	/// The title is connected: somebody can answer an approval request.
+	current: crate::terminal::Current,
+	rt: tokio::runtime::Handle,
+	/// The relay this console runs for its network (Settings › Network), and its task.
+	local_relay: Arc<Mutex<(pulsar_console_ui::LocalRelay, Option<tokio::task::JoinHandle<()>>)>>,
+}
+
+impl HostManager {
+	/// A rumble on the first pad of the device of `session` (the menus' pulse).
+	fn say_rumble(&self, session: u64, large: u8, small: u8) {
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.say(session, pulsar_client_engine::pulsar_core::service::DataMsg::Rumble { slot: 0, large, small });
+		}
+	}
+}
+
+impl HostManager {
+	fn events(&self) -> EventSink {
+		let (status, current) = (self.status.clone(), self.current.clone());
+		Arc::new(move |ev: HostEvent| {
+			log!("{ev:?}");
+			// With the app on screen its home screen says all of this: no toasts over it.
+			let notify = |text: &str| {
+				if current.lock().unwrap().is_none() {
+					notify(text);
+				}
+			};
+			let mut st = status.lock().unwrap();
+			match ev {
+				HostEvent::Listening { port } => {
+					st.address = local_ip().map(|ip| format!("{ip}:{port}"));
+				}
+				HostEvent::Registered { id } => {
+					st.relay_auth = None;
+					st.id = Some(id);
+					st.relay_ok = true;
+					notify(&if st.otp.is_empty() { format!("Pulsar host ready\nID {}", group(id)) } else { format!("Pulsar host ready\nID {}  ·  password {}", group(id), st.otp) });
+				}
+				HostEvent::OneTimePassword(p) => {
+					if let Some(shown) = st.id.filter(|_| !p.is_empty() && st.otp != p) {
+						notify(&format!("Pulsar  ID {}  ·  new password {p}", group(shown)));
+					}
+					st.otp = p;
+				}
+				HostEvent::RegisterFailed { error, fatal } => {
+					st.relay_ok = false;
+					if error.contains("relay requires authentication") {
+						st.relay_auth = Some(false);
+					} else if error.contains("relay authentication failed") {
+						st.relay_auth = Some(true);
+					}
+					if fatal {
+						notify(&format!("Pulsar host: {error}"));
+					}
+				}
+				HostEvent::SessionStarted { peer, .. } => {
+					let name = if peer.name.is_empty() { peer.peer.clone() } else { peer.name.clone() };
+					notify(&format!("Pulsar: {name} connected{}", if peer.view_only { " (view only)" } else { "" }));
+					let entry = (peer.session, HostSession { peer: name, view_only: peer.view_only, ..HostSession::default() });
+					if st.session.is_some() {
+						st.others.push(entry);
+					} else {
+						st.session = Some(entry);
+						st.chat.clear();
+						st.received.clear();
+						st.blocked = false;
+					}
+				}
+				HostEvent::PeerName { session, name } => {
+					let all = &mut *st;
+					if let Some((_, s)) = all.session.iter_mut().chain(all.others.iter_mut()).find(|(id, _)| *id == session) {
+						s.peer = name;
+					}
+				}
+				HostEvent::StreamStarted { session, stream } => {
+					let all = &mut *st;
+					if let Some((_, s)) = all.session.iter_mut().chain(all.others.iter_mut()).find(|(id, _)| *id == session) {
+						s.codec = format!("{:?}", stream.codec);
+						(s.width, s.height, s.fps, s.kbps) = (stream.width, stream.height, stream.fps, stream.kbps);
+					}
+				}
+				HostEvent::SessionEnded { session, .. } => {
+					if st.session.as_ref().is_some_and(|(id, _)| *id == session) {
+						// The first watcher (if any) is the one shown now; it gets the stream when it asks again.
+						st.session = if st.others.is_empty() { None } else { Some(st.others.remove(0)) };
+					} else {
+						st.others.retain(|(id, _)| *id != session);
+					}
+				}
+				HostEvent::Error(e) => notify(&format!("Pulsar host: {e}")),
+				HostEvent::Chat { text, .. } => {
+					notify(&format!("Pulsar: {text}"));
+					st.chat.push(pulsar_console_ui::ChatLine { mine: false, text });
+				}
+				// No clipboard on a PS5: the text shows in the chat.
+				HostEvent::Clipboard { text, .. } => st.chat.push(pulsar_console_ui::ChatLine { mine: false, text }),
+				HostEvent::File { msg, .. } => {
+					use pulsar_client_engine::pulsar_core::service::DataMsg;
+					match msg {
+						DataMsg::FileBegin { id, name, size, .. } => st.files.begin(id, &name, size, std::path::Path::new(DIR)),
+						DataMsg::FileChunk { id, data, .. } => st.files.chunk(id, &data),
+						DataMsg::FileEnd { id } => {
+							if let Some(name) = st.files.end(id) {
+								notify(&format!("Pulsar: received {name}"));
+								st.received.push(name);
+							}
+						}
+						_ => {}
+					}
+				}
+				_ => {}
+			}
+		})
+	}
+
+	/// Asks the person at the console, if the app is on screen. Without it the request stays open and the
+	/// client's password prompt is the way in.
+	fn approver(&self) -> Approver {
+		let (status, current) = (self.status.clone(), self.current.clone());
+		Arc::new(move |request: ApprovalRequest| {
+			let (status, current) = (status.clone(), current.clone());
+			Box::pin(async move {
+				if current.lock().unwrap().is_none() {
+					// Nobody to ask: a connect waits for its password, a pairing request is refused.
+					if request.pairing.is_some() {
+						return Approval::Deny;
+					}
+					return std::future::pending::<Approval>().await;
+				}
+				let (tx, rx) = tokio::sync::oneshot::channel();
+				let (shown, pairing) = match &request.pairing {
+					Some(name) if !name.trim().is_empty() => (name.clone(), true),
+					Some(_) => (request.peer.clone(), true),
+					None => (request.peer.clone(), false),
+				};
+				// One prompt at a time: a newer request replaces (and so refuses) an older one.
+				status.lock().unwrap().incoming = Some((shown, pairing, tx));
+				let answer = rx.await.unwrap_or(Approval::Deny);
+				log!("{} for {}: {answer:?}", if pairing { "pairing" } else { "approval" }, request.peer);
+				answer
+			})
+		})
+	}
+
+	async fn start_now(status: Arc<Mutex<Status>>, slot: Arc<Mutex<Option<Host>>>, events: EventSink, approver: Approver) {
+		let mut config = HostConfig::load(DIR);
+		if let Some((password, code)) = status.lock().unwrap().relay_creds.take() {
+			config.relay_password = Some(password);
+			config.relay_totp = code;
+		}
+		config.core.device_name = device_name();
+		log!("device name: {}", config.core.device_name);
+		apply_access(&mut config);
+		let _ = config.save();
+		// More devices than one: they all watch the same stream (one capture, one encode); the first one plays.
+		config.options.busy = pulsar_host_engine::BusyPolicy::Share;
+		// The app's hosting settings: the highest bitrate sent.
+		let (settings, _) = crate::app::load(std::path::Path::new(DIR));
+		if settings.host_max_mbps > 0 {
+			config.options.max_kbps = settings.host_max_mbps * 1000;
+			config.options.default_kbps = config.options.default_kbps.min(config.options.max_kbps);
+		}
+		// The console's mouse is relative only: the client sends raw deltas (a game camera turns past the edge).
+		config.options.relative_mouse = true;
+		// With a relay of its own, the host registers there (the saved relay stays for later).
+		if config.core.use_local_relay {
+			config.core.relay = format!("127.0.0.1:{}", crate::app::LOCAL_RELAY_PORT);
+			config.config_path = None;
+		}
+		{
+			let mut st = status.lock().unwrap();
+			st.unattended = config.core.unattended_access;
+			st.password = config.core.connect_password.clone();
+			st.name = config.core.device_name.clone();
+		}
+		let media = Ps5Media::new();
+		let backends = Backends { video: Arc::new(media.clone()), audio: Some(Arc::new(media)), input: Box::new(Ps5Input::new()), input_features: Vec::new() };
+		// A client's file manager sees these folders; its game list is the installed games.
+		let files = pulsar_host_engine::FsRoots(vec![
+			(String::from("data"), "/data".into()),
+			(String::from("user"), "/user".into()),
+			(String::from("mnt"), "/mnt".into()),
+		], {
+			// This app's keys and passwords (its received files stay visible), and other tools' secrets.
+			let mut deny: Vec<std::path::PathBuf> = ["identity.key", "client-identity.key", "config.json", "access.json", "paired_devices.json", "client-relay-keys.json", "host-engine.json", "app.json"]
+				.iter()
+				.map(|f| std::path::Path::new(DIR).join(f))
+				.collect();
+			deny.extend(["/data/ps5upload/ava", "/data/ps5upload/smb"].map(std::path::PathBuf::from));
+			deny
+		});
+		// Who this host is for the clients' lists: the console user's picture, small.
+		let avatar = ps5_input::user::foreground()
+			.ok()
+			.flatten()
+			.and_then(|u| std::fs::read(format!("/system_data/priv/cache/profile/0x{u:08X}/avatar.png")).ok())
+			.and_then(|png| crate::avatar::for_peers(&png));
+		let extras = HostExtras {
+			approver: Some(approver),
+			files: Some(files),
+			games: Some(Arc::new(Ps5Games::default())),
+			avatar,
+			..HostExtras::default()
+		};
+		let result = Host::start(config, backends, events, extras).await;
+		let mut st = status.lock().unwrap();
+		st.starting = false;
+		match result {
+			Ok(host) => {
+				st.running = true;
+				st.failed = None;
+				*slot.lock().unwrap() = Some(host);
+			}
+			Err(e) => {
+				log!("host start failed: {e:?}");
+				st.failed = Some(e.to_string());
+			}
+		}
+	}
+
+	async fn stop_now(&self) {
+		let host = self.host.lock().unwrap().take();
+		if let Some(host) = host {
+			host.stop().await;
+		}
+		let mut st = self.status.lock().unwrap();
+		st.running = false;
+		st.starting = false;
+		st.id = None;
+		st.session = None;
+		st.others.clear();
+		st.incoming = None;
+	}
+}
+
+impl HostControl for HostManager {
+	fn state(&self) -> HostState {
+		let st = self.status.lock().unwrap();
+		if let Some(error) = &st.failed {
+			return HostState::Failed(error.clone());
+		}
+		if st.starting {
+			return HostState::Starting;
+		}
+		if !st.running {
+			return HostState::Stopped;
+		}
+		HostState::Running {
+			id: st.id.map(|id| format!("{id:09}")),
+			name: st.name.clone(),
+			relay_ok: st.relay_ok,
+			session: st.session.as_ref().map(|(_, s)| HostSession { watchers: st.others.len() as u32, ..s.clone() }),
+			otp: (!st.otp.is_empty()).then(|| st.otp.clone()),
+			incoming: st.incoming.as_ref().map(|(peer, _, _)| peer.clone()),
+			incoming_pair: st.incoming.as_ref().is_some_and(|(_, pair, _)| *pair),
+			address: st.address.clone(),
+		}
+	}
+
+	fn start(&self) {
+		{
+			let mut st = self.status.lock().unwrap();
+			if st.starting || st.running {
+				return;
+			}
+			st.starting = true;
+			st.failed = None;
+		}
+		self.rt.spawn(Self::start_now(self.status.clone(), self.host.clone(), self.events(), self.approver()));
+	}
+
+	fn stop(&self) {
+		let host = self.host.lock().unwrap().take();
+		{
+			let mut st = self.status.lock().unwrap();
+			st.running = false;
+			st.starting = false;
+			st.failed = None;
+			st.id = None;
+			st.session = None;
+		st.others.clear();
+			st.incoming = None;
+		}
+		if let Some(host) = host {
+			self.rt.spawn(host.stop());
+		}
+	}
+
+	fn answer(&self, allow: bool, view_only: bool) {
+		if let Some((_, _, tx)) = self.status.lock().unwrap().incoming.take() {
+			let _ = tx.send(match (allow, view_only) {
+				(false, _) => Approval::Deny,
+				(true, false) => Approval::Allow,
+				(true, true) => Approval::ViewOnly,
+			});
+		}
+	}
+
+	fn access(&self) -> (bool, Option<String>) {
+		let config = HostConfig::load(DIR);
+		(config.core.unattended_access, (!config.core.connect_password.is_empty()).then(|| config.core.connect_password.clone()))
+	}
+
+	fn set_access(&self, unattended: bool, password: Option<String>) {
+		let password = password.unwrap_or_default();
+		{
+			let mut st = self.status.lock().unwrap();
+			st.unattended = unattended;
+			st.password = password.clone();
+		}
+		// For the next start too.
+		let mut config = HostConfig::load(DIR);
+		config.core.unattended_access = unattended;
+		config.core.connect_password = password.clone();
+		let totp = config.core.totp_secret.clone();
+		let _ = config.save();
+		let one_time = config.options.one_time_password;
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.set_access(unattended, &password, &totp);
+			// Unattended access asks for nothing: no one-time password then.
+			host.set_one_time_password(one_time && !unattended);
+		}
+		log!("access: unattended {unattended}, password {}", if password.is_empty() { "none" } else { "set" });
+	}
+
+	fn user_picture(&self) -> Option<Vec<u8>> {
+		let user = ps5_input::user::foreground().ok().flatten()?;
+		std::fs::read(format!("/system_data/priv/cache/profile/0x{user:08X}/avatar.png")).ok()
+	}
+
+	fn one_time(&self) -> bool {
+		HostConfig::load(DIR).options.one_time_password
+	}
+
+	fn set_one_time(&self, on: bool) {
+		let mut config = HostConfig::load(DIR);
+		config.options.one_time_password = on;
+		let unattended = config.core.unattended_access;
+		let _ = config.save();
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.set_one_time_password(on && !unattended);
+		}
+		log!("access: one-time password {}", if on { "on" } else { "off" });
+	}
+
+	fn relay(&self) -> String {
+		HostConfig::load(DIR).core.relay
+	}
+
+	fn device_name(&self) -> String {
+		device_name()
+	}
+
+	fn set_device_name(&self, name: &str) {
+		// The name lives in access.json (other keys there stay as they are).
+		let path = format!("{DIR}/access.json");
+		let mut v = std::fs::read_to_string(&path)
+			.ok()
+			.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+			.filter(|v| v.is_object())
+			.unwrap_or_else(|| serde_json::json!({}));
+		let name = name.trim();
+		if name.is_empty() {
+			v.as_object_mut().unwrap().remove("name");
+		} else {
+			v["name"] = serde_json::Value::String(name.chars().take(32).collect());
+		}
+		let _ = std::fs::write(&path, v.to_string());
+		let now = device_name();
+		self.status.lock().unwrap().name = now.clone();
+		log!("device name: {now}");
+		// Registration and the LAN beacon carry the name: the host starts again with it.
+		self.restart();
+	}
+
+	fn set_network(&self, mode: pulsar_console_ui::NetMode, port: u16, mapping: bool) {
+		use pulsar_client_engine::pulsar_core::NetworkMode as M;
+		let mut config = HostConfig::load(DIR);
+		let mode = match mode {
+			pulsar_console_ui::NetMode::Auto => M::Auto,
+			pulsar_console_ui::NetMode::P2pOnly => M::P2pOnly,
+			pulsar_console_ui::NetMode::RelayOnly => M::RelayOnly,
+		};
+		if config.core.network_mode == mode && config.core.node_port == port && config.core.port_mapping == mapping {
+			return;
+		}
+		config.core.network_mode = mode;
+		config.core.node_port = port;
+		config.core.port_mapping = mapping;
+		let _ = config.save();
+		log!("network: {mode:?}, port {port}, port mapping {mapping}");
+		self.restart();
+	}
+
+	fn set_local_relay(&self, on: bool) {
+		let mut config = HostConfig::load(DIR);
+		config.core.use_local_relay = on;
+		let _ = config.save();
+		self.run_local_relay(on);
+		self.restart();
+	}
+
+	fn kick(&self) {
+		let session = self.status.lock().unwrap().session.as_ref().map(|(id, _)| *id);
+		if let (Some(id), Some(host)) = (session, self.host.lock().unwrap().as_ref()) {
+			host.kick(id);
+		}
+	}
+
+	fn set_blocked(&self, blocked: bool) {
+		let mut st = self.status.lock().unwrap();
+		if let (Some((id, s)), Some(host)) = (st.session.as_mut(), self.host.lock().unwrap().as_ref()) {
+			host.set_blocked(*id, blocked);
+			s.blocked = blocked;
+			log!("hosting: controls {}", if blocked { "blocked" } else { "given back" });
+		}
+		st.blocked = blocked;
+	}
+
+	fn send_chat(&self, text: &str) {
+		let mut st = self.status.lock().unwrap();
+		// Everybody connected reads it: the one who plays and those who watch.
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			for (id, _) in st.session.iter().chain(st.others.iter()) {
+				host.say(*id, pulsar_client_engine::pulsar_core::service::DataMsg::Chat(text.to_string()));
+			}
+		}
+		st.chat.push(pulsar_console_ui::ChatLine { mine: true, text: text.to_string() });
+	}
+
+	fn pulse(&self, strength: u8) -> bool {
+		let st = self.status.lock().unwrap();
+		let Some((id, s)) = st.session.as_ref() else { return false };
+		if s.view_only || st.blocked {
+			return false;
+		}
+		let (large, small) = [(70, 40), (140, 90), (230, 160)][strength.min(2) as usize];
+		self.say_rumble(*id, large, small);
+		true
+	}
+
+	fn pulse_off(&self) {
+		let id = self.status.lock().unwrap().session.as_ref().map(|(id, _)| *id);
+		if let Some(id) = id {
+			self.say_rumble(id, 0, 0);
+		}
+	}
+
+	fn new_password(&self) {
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.new_one_time_password();
+		}
+	}
+
+	fn chat(&self) -> Vec<pulsar_console_ui::ChatLine> {
+		self.status.lock().unwrap().chat.clone()
+	}
+
+	fn received(&self) -> Vec<String> {
+		self.status.lock().unwrap().received.clone()
+	}
+
+	fn set_hosting(&self, max_mbps: u32, audio: bool) {
+		let mut config = HostConfig::load(DIR);
+		if config.core.transmit_audio == audio {
+			// The bitrate cap is read at start (see `start_now`): nothing to save for it.
+			log!("hosting: highest bitrate {max_mbps} Mbit/s (next start)");
+			return;
+		}
+		config.core.transmit_audio = audio;
+		let _ = config.save();
+		log!("hosting: sound {}", if audio { "on" } else { "off" });
+	}
+
+	fn local_relay(&self) -> pulsar_console_ui::LocalRelay {
+		self.local_relay.lock().unwrap().0.clone()
+	}
+
+	fn relay_auth_needed(&self) -> Option<bool> {
+		self.status.lock().unwrap().relay_auth
+	}
+
+	fn relay_signed_in(&self) -> bool {
+		let config = HostConfig::load(DIR);
+		config.core.relay_key_for(&config.core.relay).is_some()
+	}
+
+	fn relay_sign_in(&self, password: &str, code: Option<&str>) {
+		log!("relay sign-in: password given, code {}", if code.is_some() { "given" } else { "none" });
+		{
+			let mut st = self.status.lock().unwrap();
+			st.relay_creds = Some((password.to_string(), code.map(str::to_string)));
+			st.relay_auth = None;
+		}
+		self.restart();
+	}
+
+	fn paired_devices(&self) -> Vec<pulsar_console_ui::PairedDevice> {
+		let mut list: Vec<_> = pulsar_host_engine::pairing::paired_devices(DIR)
+			.into_iter()
+			.map(|d| pulsar_console_ui::PairedDevice {
+				last_seen_unix: d.last_seen.max(d.paired_at) / 1000,
+				key: d.key,
+				name: d.name,
+				id: d.id,
+			})
+			.collect();
+		list.sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
+		list
+	}
+
+	fn public_key(&self) -> Option<[u8; 32]> {
+		self.host.lock().unwrap().as_ref().map(|h| h.public_key())
+	}
+
+	fn totp(&self) -> bool {
+		!HostConfig::load(DIR).core.totp_secret.trim().is_empty()
+	}
+
+	fn set_totp(&self, secret: Option<String>) {
+		let mut config = HostConfig::load(DIR);
+		config.core.totp_secret = secret.unwrap_or_default();
+		let _ = config.save();
+		let (unattended, password, totp) =
+			(config.core.unattended_access, config.core.connect_password.clone(), config.core.totp_secret.clone());
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.set_access(unattended, &password, &totp);
+		}
+		log!("two-factor code: {}", if totp.is_empty() { "off" } else { "on" });
+	}
+
+	fn forget_paired(&self, key: Option<&str>) {
+		match key {
+			Some(k) => log!("paired device forgotten: {}", pulsar_host_engine::pairing::forget(DIR, k)),
+			None => log!("paired devices forgotten: {}", pulsar_host_engine::pairing::forget_all(DIR)),
+		}
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.forget_grace();
+		}
+	}
+
+	fn set_relay(&self, relay: &str) {
+		let mut config = HostConfig::load(DIR);
+		if config.core.relay == relay {
+			return;
+		}
+		config.core.relay = relay.to_string();
+		let _ = config.save();
+		log!("relay: {relay}");
+		self.restart();
+	}
+}
+
+impl HostManager {
+	/// Starts or stops the relay on this console (on its usual port, for the whole network).
+	fn run_local_relay(&self, on: bool) {
+		let mut slot = self.local_relay.lock().unwrap();
+		if let Some(task) = slot.1.take() {
+			task.abort();
+		}
+		if !on {
+			slot.0 = pulsar_console_ui::LocalRelay::Off;
+			log!("local relay: off");
+			return;
+		}
+		slot.0 = pulsar_console_ui::LocalRelay::Starting;
+		let state = self.local_relay.clone();
+		let task = self.rt.spawn(async move {
+			let port = crate::app::LOCAL_RELAY_PORT;
+			match pulsar_relay::Relay::bind(([0, 0, 0, 0], port).into()).await {
+				Ok(relay) => {
+					let bound = relay.local_addr().map(|a| a.port()).unwrap_or(port);
+					let addr = match local_ip() {
+						Some(ip) => format!("{ip}:{bound}"),
+						None => format!("port {bound}"),
+					};
+					log!("local relay: on at {addr}");
+					state.lock().unwrap().0 = pulsar_console_ui::LocalRelay::On(addr);
+					if let Err(e) = relay.run().await {
+						log!("local relay stopped: {e}");
+						state.lock().unwrap().0 = pulsar_console_ui::LocalRelay::Failed(e.to_string());
+					}
+				}
+				Err(e) => {
+					log!("local relay: bind failed: {e}");
+					state.lock().unwrap().0 = pulsar_console_ui::LocalRelay::Failed(e.to_string());
+				}
+			}
+		});
+		slot.1 = Some(task);
+	}
+
+	/// A host that runs, or that failed (perhaps on the old relay), starts again with the saved
+	/// settings.
+	fn restart(&self) {
+		{
+			let mut st = self.status.lock().unwrap();
+			if !(st.running || st.starting || st.failed.is_some()) {
+				return;
+			}
+			st.running = false;
+			st.starting = true;
+			st.failed = None;
+			st.id = None;
+			st.relay_ok = false;
+			st.session = None;
+		st.others.clear();
+			st.incoming = None;
+		}
+		let old = self.host.lock().unwrap().take();
+		let (status, slot, events, approver) = (self.status.clone(), self.host.clone(), self.events(), self.approver());
+		self.rt.spawn(async move {
+			// The old host first: it holds the node's port.
+			if let Some(old) = old {
+				old.stop().await;
+			}
+			Self::start_now(status, slot, events, approver).await;
+		});
+	}
+}
+
+/// The payload's stop signal (set while it runs): the app's "Close Pulsar" with "Also stop hosting" uses it.
+static QUIT_SIGNAL: std::sync::OnceLock<Arc<tokio::sync::Notify>> = std::sync::OnceLock::new();
+
+/// After an update: the installed `host.elf` goes to the ELF loader, which starts it; the new payload asks this
+/// one to quit (as any newer payload does).
+pub(crate) fn start_new_payload() {
+	let path = format!("{}/payloads/host.elf", crate::update::APP_DIR);
+	let elf = match std::fs::read(&path) {
+		Ok(b) => b,
+		Err(e) => {
+			log!("update: cannot read {path}: {e}");
+			return;
+		}
+	};
+	match std::net::TcpStream::connect(("127.0.0.1", 9021)) {
+		Ok(mut s) => {
+			use std::io::Write;
+			match s.write_all(&elf) {
+				Ok(()) => log!("update: the new payload ({} bytes) went to the loader", elf.len()),
+				Err(e) => log!("update: sending the new payload: {e}"),
+			}
+		}
+		Err(e) => log!("update: no ELF loader on port 9021 ({e}); the app starts the new payload when it opens"),
+	}
+}
+
+/// Stops this payload: hosting, the local relay, everything (the title starts it again when it opens).
+pub(crate) fn request_quit() {
+	if let Some(q) = QUIT_SIGNAL.get() {
+		q.notify_waiters();
+		q.notify_one();
+	}
+}
+
+async fn run(listener: TcpListener) -> Result<(), String> {
+	listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+	let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+	// The title's terminal connects here; a newer payload says quit here.
+	let quit = Arc::new(tokio::sync::Notify::new());
+	let _ = QUIT_SIGNAL.set(quit.clone());
+	let current: crate::terminal::Current = Arc::new(Mutex::new(None));
+	let manager = Arc::new(HostManager {
+		status: Arc::new(Mutex::new(Status::default())),
+		host: Arc::new(Mutex::new(None)),
+		current: current.clone(),
+		rt: tokio::runtime::Handle::current(),
+		local_relay: Arc::new(Mutex::new((pulsar_console_ui::LocalRelay::Off, None))),
+	});
+	if HostConfig::load(DIR).core.use_local_relay {
+		manager.run_local_relay(true);
+	}
+	// A payload sent on its own is a host; with the app, its "host when the app starts" setting decides.
+	let (settings, _) = crate::app::load(std::path::Path::new(DIR));
+	if settings.host_autostart {
+		manager.start();
+	} else {
+		log!("hosting is off in the app's settings: not started");
+	}
+	let (events_tx, events_rx) = tokio::sync::mpsc::channel(256);
+	let serve = tokio::spawn(crate::terminal::serve(listener, current.clone(), events_tx, quit.clone()));
+	let mode = std::fs::read_to_string(format!("{DIR}/demo")).map(|t| t.trim().to_string()).unwrap_or_default();
+	let demo = mode == "1";
+	let mut events_rx = events_rx;
+	if mode == "exit" {
+		log!("{DIR}/demo holds exit: the running title is told to close");
+		crate::demo::close_title(&current, &mut events_rx).await;
+	}
+	let brain: tokio::task::JoinHandle<()> = if demo {
+		log!("demo mode ({DIR}/demo holds 1): the app shows the test pattern and the demo stream");
+		tokio::spawn(crate::demo::run(current, events_rx))
+	} else {
+		let options = Options { dir: DIR.into(), console_name: device_name(), version: env!("CARGO_PKG_VERSION").to_string() };
+		tokio::spawn(crate::app::run(current, events_rx, manager.clone(), options))
+	};
+	quit.notified().await;
+	serve.abort();
+	brain.abort();
+	manager.stop_now().await;
+	Ok(())
+}
+
+#[no_mangle]
+pub extern "C" fn pulsar_main(summary: *mut c_char, cap: usize) -> i32 {
+	let _ = std::fs::create_dir_all(DIR);
+	crate::logging::start(&format!("{DIR}/host.log"));
+	log!("pulsar host {} starting, firmware {:#x}", env!("CARGO_PKG_VERSION"), ps5_avcap::firmware());
+	ps5_avcap::set_logger(|line| crate::logging::line(line));
+	let result = match claim_port() {
+		None => Err("another Pulsar payload is running and did not quit".to_string()),
+		// `demo` holding `quit`: take the port from a running payload and leave, so that nothing runs.
+		Some(_) if std::fs::read_to_string(format!("{DIR}/demo")).is_ok_and(|t| t.trim() == "quit") => Ok(()),
+		Some(listener) => match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
+			Ok(rt) => rt.block_on(run(listener)),
+			Err(e) => Err(format!("runtime: {e}")),
+		},
+	};
+	let text = match &result {
+		Ok(()) => "Pulsar host stopped".to_string(),
+		Err(e) => format!("Pulsar host: {e}"),
+	};
+	log!("{text}");
+	let bytes = text.as_bytes();
+	if !summary.is_null() && cap > 0 {
+		let n = bytes.len().min(cap - 1);
+		// SAFETY: the caller's buffer holds `cap` bytes.
+		unsafe {
+			std::ptr::copy_nonoverlapping(bytes.as_ptr(), summary as *mut u8, n);
+			*summary.add(n) = 0;
+		}
+	}
+	result.is_err() as i32
+}

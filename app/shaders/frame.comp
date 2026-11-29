@@ -1,0 +1,159 @@
+// Pulsar PS5 title: one screen picture on the GPU, into the console's tiled scan-out buffer. GPL-3.0-or-later.
+//
+// The same result as the CPU's convert.c:
+//   mode 0  up to four 8-bit NV12 pictures (one stream placed by the fit mode, or split-screen panes), BT.709
+//           limited range to RGBA8, black around them: tiled_from_nv12 / tiled_split_from_nv12, bit for bit;
+//   mode 1  one 10-bit P010 picture, BT.2020 limited range, the PQ signal passed through into R10G10B10A2:
+//           tiled_hdr_from_p010, bit for bit for the video (the UI layer's float blend may differ by one step);
+//   mode 3  the UI layer alone, copied (display.c's tile_blit) inside the region.
+// A mode-0 pane can be a 10-bit picture shown in SDR (`wide`: its samples' top 8 bits, as vdec.c's 8-bit copy).
+// The work covers the region rx, ry, rw x rh (rx and rw multiples of 4); `linear` writes a row-linear RGBA8
+// picture instead of the tiled layout (FSR's input).
+// The UI layer (row-linear RGBA8, straight alpha, uw x uh) is blended on top inside its rectangle (in the screen's
+// pixels), scaled to the screen when that is larger (ui_layer.glsl). One invocation writes 4 pixels of one row
+// (16 bytes, one row of one half of a micro tile).
+//
+// Buffers only: compiled to SPIR-V with glslang, then to a PS5 (GFX10.3) shader binary with opengnm-psbc.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Luma0 { uint luma0[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Luma1 { uint luma1[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Luma2 { uint luma2[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Luma3 { uint luma3[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Chroma0 { uint chroma0[]; };
+layout(std430, set = 0, binding = 5) readonly buffer Chroma1 { uint chroma1[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Chroma2 { uint chroma2[]; };
+layout(std430, set = 0, binding = 7) readonly buffer Chroma3 { uint chroma3[]; };
+layout(std430, set = 0, binding = 8) writeonly buffer Target { uvec4 target[]; };
+struct Pane {
+	uint dx, dy, dw, dh; // where it goes on the screen
+	uint sx, sy, sw, sh; // the part of the picture shown there
+	uint pitch;          // row pitch: bytes (8-bit) or 16-bit samples (mode 1, wide)
+	uint shift;          // 16-bit samples: right shift (mode 1: to 10 bits; wide: to 8 bits)
+	uint used, wide;
+};
+layout(std430, set = 0, binding = 9) readonly buffer Params {
+	uint width, height, mode, panes;
+	uint ox, oy, ow, oh; // the UI layer's rectangle (ow = 0: none)
+	uint ostride, linear, rx, ry;
+	uint rw, rh, uw, uh; // the region; the UI layer's size
+	Pane pane[4];
+} p;
+layout(std430, set = 0, binding = 10) readonly buffer Overlay { uint overlay[]; };
+// mode 1: sRGB to linear (256 floats), then linear to PQ code (4097 values), as convert.c's hdr_init makes them.
+// Then the HDR brightness table: a 10-bit PQ code to the boosted one (identity at 1x).
+layout(std430, set = 0, binding = 11) readonly buffer Hdr { float srgb_linear[256]; uint pq_of_linear[4097]; uint pq_gain[1024]; };
+
+#include "ui_layer.glsl"
+
+uint luma_word(uint k, uint i) { return k == 0u ? luma0[i] : k == 1u ? luma1[i] : k == 2u ? luma2[i] : luma3[i]; }
+uint chroma_word(uint k, uint i) { return k == 0u ? chroma0[i] : k == 1u ? chroma1[i] : k == 2u ? chroma2[i] : chroma3[i]; }
+uint luma8(uint k, uint i) { return (luma_word(k, i >> 2) >> ((i & 3u) * 8u)) & 0xffu; }
+uint chroma8(uint k, uint i) { return (chroma_word(k, i >> 2) >> ((i & 3u) * 8u)) & 0xffu; }
+uint luma16(uint k, uint i) { return (luma_word(k, i >> 1) >> ((i & 1u) * 16u)) & 0xffffu; }
+uint chroma16(uint k, uint i) { return (chroma_word(k, i >> 1) >> ((i & 1u) * 16u)) & 0xffffu; }
+
+int mulhrs(int a, int k) { return (a * k + 0x4000) >> 15; }
+
+uint rgba(int yv, int u, int v) {
+	int c = (yv - 16) * 64, d = (u - 128) * 64, e = (v - 128) * 64;
+	int l = mulhrs(c, 596);
+	uint r = uint(clamp(l + mulhrs(e, 918), 0, 255));
+	uint g = uint(clamp(l - mulhrs(d, 109) - mulhrs(e, 273), 0, 255));
+	uint b = uint(clamp(l + mulhrs(d, 1081), 0, 255));
+	return r | (g << 8) | (b << 16) | 0xff000000u;
+}
+
+uint pq(int y, int cb, int cr) {
+	int yy = (y - 64) * 4783;
+	cb -= 512;
+	cr -= 512;
+	int r = (yy + 6896 * cr + 2048) >> 12;
+	int g = (yy - 770 * cb - 2672 * cr + 2048) >> 12;
+	int b = (yy + 8799 * cb + 2048) >> 12;
+	return pq_gain[clamp(r, 0, 1023)] | (pq_gain[clamp(g, 0, 1023)] << 10) | (pq_gain[clamp(b, 0, 1023)] << 20) | (3u << 30);
+}
+
+uint picture(uint x, uint y) {
+	for (uint k = 0u; k < p.panes; ++k) {
+		Pane q = p.pane[k];
+		if (q.used == 0u || x < q.dx || x >= q.dx + q.dw || y < q.dy || y >= q.dy + q.dh) continue;
+		uint px = q.sx + (x - q.dx) * q.sw / q.dw;
+		uint py = q.sy + (y - q.dy) * q.sh / q.dh;
+		uint c = (py >> 1) * q.pitch + (px & ~1u);
+		if (p.mode == 1u)
+			return pq(int(luma16(k, py * q.pitch + px) >> q.shift), int(chroma16(k, c) >> q.shift), int(chroma16(k, c + 1u) >> q.shift));
+		if (q.wide != 0u)
+			return rgba(int((luma16(k, py * q.pitch + px) >> q.shift) & 255u), int((chroma16(k, c) >> q.shift) & 255u),
+			            int((chroma16(k, c + 1u) >> q.shift) & 255u));
+		return rgba(int(luma8(k, py * q.pitch + px)), int(chroma8(k, c)), int(chroma8(k, c + 1u)));
+	}
+	return p.mode == 1u ? pq(64, 512, 512) : 0xff000000u;
+}
+
+uint blend8(uint px, uint o) {
+	uint a = o >> 24;
+	if (a == 0u) return px;
+	uint outp = 0xff000000u;
+	for (uint i = 0u; i < 24u; i += 8u) {
+		uint v = ((o >> i) & 0xffu) * a + ((px >> i) & 0xffu) * (255u - a) + 128u;
+		outp |= ((v + (v >> 8)) >> 8) << i;
+	}
+	return outp;
+}
+
+uint blend_pq(uint under, uint o) {
+	uint a = o >> 24;
+	if (a == 0u) return under;
+	float r = srgb_linear[o & 0xffu], g = srgb_linear[(o >> 8) & 0xffu], b = srgb_linear[(o >> 16) & 0xffu];
+	precise float l0 = 0.6274 * r + 0.3293 * g + 0.0433 * b;
+	precise float l1 = 0.0691 * r + 0.9195 * g + 0.0114 * b;
+	precise float l2 = 0.0164 * r + 0.0880 * g + 0.8956 * b;
+	float lin[3] = float[3](l0, l1, l2);
+	uint outp = 3u << 30;
+	for (uint c = 0u; c < 3u; ++c) {
+		float l = clamp(lin[c], 0.0, 1.0);
+		uint code = pq_of_linear[int(l * 4096.0 + 0.5)];
+		uint u = (under >> (10u * c)) & 1023u;
+		outp |= ((code * a + u * (255u - a) + 127u) / 255u) << (10u * c);
+	}
+	return outp;
+}
+
+// Byte offset of a micro tile inside its block (convert.c, micro_offset).
+uint micro_offset(uint mx, uint my) {
+	uint x3 = mx & 1u, x4 = (mx >> 1) & 1u, x5 = (mx >> 2) & 1u, x6 = (mx >> 3) & 1u;
+	uint y3 = my & 1u, y4 = (my >> 1) & 1u, y5 = (my >> 2) & 1u, y6 = (my >> 3) & 1u;
+	return ((x3 ^ y3) << 8) | ((x4 ^ y4) << 9) | ((x6 ^ y5) << 10) | ((x5 ^ y6) << 11) | (y3 << 12) | (x4 << 13) |
+	       (y6 << 14) | (x6 << 15);
+}
+
+uint pixel(uint x, uint y) {
+	if (p.mode == 3u) return ui_at(x, y, p.width, p.height, p.uw, p.uh, p.ostride, false);
+	uint px = picture(x, y);
+	if (p.ow != 0u && x >= p.ox && x < p.ox + p.ow && y >= p.oy && y < p.oy + p.oh) {
+		uint o = ui_at(x, y, p.width, p.height, p.uw, p.uh, p.ostride, true);
+		px = p.mode == 1u ? blend_pq(px, o) : blend8(px, o);
+	}
+	return px;
+}
+
+void main() {
+	uint groups_per_row = p.rw >> 2;
+	uint id = gl_GlobalInvocationID.x;
+	uint y = p.ry + id / groups_per_row;
+	if (y >= p.ry + p.rh || y >= p.height) return;
+	uint x = p.rx + ((id % groups_per_row) << 2);
+	if (p.linear != 0u) {
+		target[(y * p.width + x) >> 2] = uvec4(pixel(x, y), pixel(x + 1u, y), pixel(x + 2u, y), pixel(x + 3u, y));
+		return;
+	}
+	uint blocks_per_row = (p.width + 127u) >> 7;
+	uint block = (y >> 7) * blocks_per_row + (x >> 7);
+	uint inner = ((y & 7u) << 4) | (((x >> 2) & 1u) << 7);
+	uint offset = block * 65536u + micro_offset((x >> 3) & 15u, (y >> 3) & 15u) + inner;
+	target[offset >> 4] = uvec4(pixel(x, y), pixel(x + 1u, y), pixel(x + 2u, y), pixel(x + 3u, y));
+}

@@ -1,0 +1,527 @@
+//! The host: owns the `Node`, registers it, announces it on the LAN, accepts sessions.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pulsar_core::proto::DEFAULT_RELAY_PORT;
+use pulsar_core::{ConnError, Discovery, Identity, Node, RelayCreds};
+use tokio::sync::Notify;
+
+use crate::auth::{Gate, Policy};
+use crate::backend::{AudioSource, Backends, InputSink, VideoSource};
+use crate::config::{Approver, EventSink, HostConfig, HostEvent, HostOptions};
+use crate::stream::{DropFilter, StreamCounters};
+
+/// Why the host could not start.
+#[derive(Debug)]
+pub enum HostError {
+	/// The relay address in the config is empty or does not resolve.
+	BadRelay(String),
+	/// The node's UDP socket could not be bound (the port is taken?).
+	Bind(std::io::Error),
+	/// The video source reports no codec.
+	NoCodec,
+}
+
+impl std::fmt::Display for HostError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			HostError::BadRelay(r) => write!(f, "relay address \"{r}\" is not usable"),
+			HostError::Bind(e) => write!(f, "could not bind the node socket: {e}"),
+			HostError::NoCodec => write!(f, "the video source offers no codec"),
+		}
+	}
+}
+
+impl std::error::Error for HostError {}
+
+/// Optional parts of a host.
+#[derive(Default)]
+pub struct HostExtras {
+	/// Asks the person at the host about a client without a valid password (`None` = nobody
+	/// to ask: only a password, or unattended access, lets a client in).
+	pub approver: Option<Approver>,
+	/// Test hook: drop outgoing media datagrams (see [`DropFilter`]).
+	pub drop_filter: Option<DropFilter>,
+	/// Folders a client's file manager may browse and download from (`None` = no file manager).
+	pub files: Option<crate::files::FsRoots>,
+	/// The games a client may list and start (`None` = none).
+	pub games: Option<Arc<dyn GameLibrary>>,
+	/// This host's picture for the clients' lists (a small PNG or JPEG, at most 14 KB).
+	pub avatar: Option<Vec<u8>>,
+}
+
+/// The stream the owner runs, for sessions that watch it.
+#[derive(Clone)]
+pub(crate) struct LiveStream {
+	pub video: Arc<crate::stream::VideoShared>,
+	pub codec: pulsar_rtp::Codec,
+	pub kbps: u32,
+	pub label: String,
+	pub info: crate::config::StreamInfo,
+}
+
+/// A session watching the owner's stream: where its copies of the packets go.
+pub(crate) struct Watcher {
+	pub video: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+	pub audio: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+/// The host's games for a client's game list (`ListGames`) and its `Launch`.
+pub trait GameLibrary: Send + Sync {
+	fn list(&self) -> Vec<pulsar_core::GameInfo>;
+	/// Start the game with this id (a running one is closed first, as the platform needs).
+	fn launch(&self, id: &str);
+}
+
+/// The result of asking for the stream.
+pub(crate) enum Claim {
+	/// Nobody had it (or this session already did).
+	Free,
+	/// Another client has it and keeps it.
+	Busy,
+	/// It was taken from this session: tell it to go.
+	TookOver(Arc<Notify>),
+}
+
+struct Owner {
+	session: u64,
+	pubkey: Option<[u8; 32]>,
+	kick: Arc<Notify>,
+}
+
+/// State shared by every session of a host.
+pub(crate) struct HostShared {
+	/// Sent to each client with its first stream: who this host is.
+	pub avatar: Option<Vec<u8>>,
+	pub name: String,
+	pub options: HostOptions,
+	pub video: Arc<dyn VideoSource>,
+	pub audio: Option<Arc<dyn AudioSource>>,
+	pub input: Mutex<Box<dyn InputSink>>,
+	pub input_features: Vec<String>,
+	pub events: EventSink,
+	pub gate: Gate,
+	pub transmit_audio: bool,
+	policy: Mutex<Policy>,
+	owner: Mutex<Option<Owner>>,
+	/// Held by the session whose capture is open: there is one encoder.
+	pub encoder: Arc<tokio::sync::Mutex<()>>,
+	/// Every accepted session's kick handle.
+	pub sessions: Mutex<HashMap<u64, Arc<Notify>>>,
+	pub files: Option<crate::files::FsRoots>,
+	pub games: Option<Arc<dyn GameLibrary>>,
+	/// [`BusyPolicy::Share`]: the stream that runs (its encoder side and what clients are told about it) and the
+	/// sessions watching it (their video and audio forwarders' intakes).
+	pub live: Mutex<Option<LiveStream>>,
+	pub watchers: Mutex<HashMap<u64, Watcher>>,
+	/// Every accepted session's side channel and its "control blocked" switch (see [`Host::say`],
+	/// [`Host::set_blocked`]).
+	pub links: Mutex<HashMap<u64, (tokio::sync::mpsc::Sender<pulsar_core::service::DataMsg>, Arc<std::sync::atomic::AtomicBool>)>>,
+	pub drop_filter: Option<DropFilter>,
+	pub counters: Arc<StreamCounters>,
+	/// `paired_devices.json` next to `config.json`; `None` for an in-memory config (no pairing).
+	pub pairing: Option<std::path::PathBuf>,
+	/// Devices let in: key -> (live sessions, when the last one was let in). See `preauthorized`.
+	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
+}
+
+/// How long a let-in device may connect again without the password (a reconnect after a drop, a
+/// second window): as the desktop host.
+const PREAUTH_RECENT: std::time::Duration = std::time::Duration::from_secs(90);
+
+impl HostShared {
+	pub(crate) fn policy(&self) -> Policy {
+		self.policy.lock().unwrap().clone()
+	}
+
+	/// The device with this key has a live session here, or was let in within
+	/// [`PREAUTH_RECENT`]. A view-only session never counts (it proved nothing).
+	pub(crate) fn preauthorized(&self, key: &[u8; 32]) -> bool {
+		self.preauth.lock().unwrap().get(key).is_some_and(|(live, at)| *live > 0 || at.elapsed() < PREAUTH_RECENT)
+	}
+
+	pub(crate) fn preauth_add(&self, key: [u8; 32]) {
+		let mut g = self.preauth.lock().unwrap();
+		g.retain(|_, (live, at)| *live > 0 || at.elapsed() < PREAUTH_RECENT);
+		let e = g.entry(key).or_insert((0, std::time::Instant::now()));
+		e.0 += 1;
+		e.1 = std::time::Instant::now();
+	}
+
+	/// The session ends: one live session less. The recent time stays (a reconnect).
+	pub(crate) fn preauth_remove(&self, key: &[u8; 32]) {
+		if let Some(e) = self.preauth.lock().unwrap().get_mut(key) {
+			e.0 = e.0.saturating_sub(1);
+			e.1 = std::time::Instant::now();
+		}
+	}
+
+	/// Forget every grace (access changed, pairing revoked): the next connect proves itself,
+	/// live sessions too once they end.
+	pub(crate) fn preauth_clear(&self) {
+		let mut g = self.preauth.lock().unwrap();
+		g.retain(|_, (live, _)| *live > 0);
+		let long_ago = std::time::Instant::now().checked_sub(PREAUTH_RECENT).unwrap_or_else(std::time::Instant::now);
+		for e in g.values_mut() {
+			// Live sessions still count while they last.
+			e.1 = long_ago;
+		}
+	}
+
+	/// `session` asks for the stream.
+	pub(crate) fn claim(&self, session: u64, pubkey: Option<[u8; 32]>, kick: Arc<Notify>) -> Claim {
+		let mut g = self.owner.lock().unwrap();
+		let me = Owner { session, pubkey, kick };
+		match g.as_ref() {
+			None => {
+				*g = Some(me);
+				Claim::Free
+			}
+			Some(o) if o.session == session => Claim::Free,
+			// The same device connecting again (its old session is most likely dead and still
+			// waiting out its timeout), or the policy says the newcomer wins.
+			Some(o) if (pubkey.is_some() && o.pubkey == pubkey) || self.options.busy.takes_over() => {
+				let previous = o.kick.clone();
+				*g = Some(me);
+				Claim::TookOver(previous)
+			}
+			Some(_) => Claim::Busy,
+		}
+	}
+
+	/// `session` gives the stream back (no-op when it is not the owner any more).
+	pub(crate) fn release(&self, session: u64) {
+		let mut g = self.owner.lock().unwrap();
+		if g.as_ref().is_some_and(|o| o.session == session) {
+			*g = None;
+		}
+	}
+}
+
+/// A running host. Dropping it does NOT stop it; call [`Host::stop`].
+pub struct Host {
+	shared: Arc<HostShared>,
+	node: Arc<Node>,
+	discovery: Option<Arc<Discovery>>,
+	tasks: Vec<tokio::task::JoinHandle<()>>,
+	registered: tokio::sync::watch::Receiver<Option<u32>>,
+}
+
+/// Resolve `host[:port]` (the default relay port is implied), IPv4 first.
+pub async fn resolve_relay(relay: &str) -> Option<SocketAddr> {
+	let s = relay.trim();
+	if s.is_empty() {
+		return None;
+	}
+	let with_port = if pulsar_core::config::split_relay_port(s).is_some() {
+		s.to_string()
+	} else {
+		format!("{s}:{DEFAULT_RELAY_PORT}")
+	};
+	if let Ok(addr) = with_port.parse::<SocketAddr>() {
+		return Some(addr);
+	}
+	let resolved: Vec<SocketAddr> = tokio::net::lookup_host(&with_port).await.ok()?.collect();
+	resolved.iter().copied().find(SocketAddr::is_ipv4).or_else(|| resolved.first().copied())
+}
+
+impl Host {
+	/// Bind the node, start accepting (LAN / typed-IP connects work at once) and start
+	/// registering with the relay in the background ([`HostEvent::Registered`] reports the ID;
+	/// [`Host::wait_registered`] waits for it).
+	pub async fn start(config: HostConfig, backends: Backends, events: EventSink, extras: HostExtras) -> Result<Host, HostError> {
+		if backends.video.caps().codecs.is_empty() {
+			return Err(HostError::NoCodec);
+		}
+		let core = &config.core;
+		let relay = resolve_relay(&core.relay).await.ok_or_else(|| HostError::BadRelay(core.relay.clone()))?;
+		let identity = Identity::load_or_create(&config.identity_path);
+		let creds = RelayCreds {
+			key: core.relay_key_for(&core.relay).map(str::to_string),
+			password: config.relay_password.clone().filter(|s| !s.trim().is_empty()),
+			totp: config.relay_totp.clone().filter(|s| !s.trim().is_empty()),
+		};
+		let local: SocketAddr = ([0, 0, 0, 0], core.node_port).into();
+		let name = if core.device_name.trim().is_empty() { "Pulsar Host".to_string() } else { core.device_name.clone() };
+		let node = Node::bind_with_identity_creds(local, relay, core.network_mode, name.clone(), identity, creds)
+			.await
+			.map_err(HostError::Bind)?;
+		node.set_port_mapping(core.port_mapping);
+		let port = node.local_addr().map(|a| a.port()).unwrap_or(0);
+
+		let unattended = core.unattended_access;
+		let gate = Gate::new(config.options.one_time_password && !unattended, extras.approver, {
+			let events = events.clone();
+			Box::new(move |otp| events(HostEvent::OneTimePassword(otp)))
+		});
+		let shared = Arc::new(HostShared {
+			options: config.options.clone(),
+			video: backends.video,
+			audio: backends.audio,
+			input: Mutex::new(backends.input),
+			input_features: backends.input_features,
+			events: events.clone(),
+			gate,
+			transmit_audio: core.transmit_audio,
+			policy: Mutex::new(Policy {
+				unattended,
+				connect_password: core.connect_password.clone(),
+				totp_secret: core.totp_secret.clone(),
+			}),
+			owner: Mutex::new(None),
+			encoder: Arc::new(tokio::sync::Mutex::new(())),
+			sessions: Mutex::new(HashMap::new()),
+			links: Mutex::new(HashMap::new()),
+			drop_filter: extras.drop_filter,
+			files: extras.files,
+			games: extras.games,
+			avatar: extras.avatar,
+			name: name.clone(),
+			live: Mutex::new(None),
+			watchers: Mutex::new(HashMap::new()),
+			counters: Arc::new(StreamCounters::default()),
+			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
+			preauth: Mutex::new(HashMap::new()),
+		});
+		events(HostEvent::Listening { port });
+		events(HostEvent::OneTimePassword(shared.gate.otp()));
+
+		// LAN beacon (best effort). Silent while unattended access is on: no password and no
+		// approval must not be advertised to a shared network (as the apps).
+		let discovery = if config.options.lan_discovery {
+			match Discovery::start(name, port, node.public_key(), None).await {
+				Ok(d) => {
+					d.set_paused(unattended);
+					Some(d)
+				}
+				Err(e) => {
+					tracing::warn!(error = %e, "LAN discovery could not start");
+					None
+				}
+			}
+		} else {
+			None
+		};
+
+		let mut tasks = Vec::new();
+		// Accept loop: one task per session. Started before registration so LAN / typed-IP
+		// connects work while the relay is down.
+		tasks.push(tokio::spawn({
+			let (node, shared) = (node.clone(), shared.clone());
+			async move {
+				while let Some(session) = node.next_incoming().await {
+					tokio::spawn(crate::session::run(shared.clone(), session));
+				}
+			}
+		}));
+
+		// Registration with retry, then the ID-rotation and version-error watchers.
+		let (reg_tx, registered) = tokio::sync::watch::channel(None::<u32>);
+		tasks.push(tokio::spawn({
+			let (node, events, discovery) = (node.clone(), events.clone(), discovery.clone());
+			let mut config = config.clone();
+			async move {
+				let mut wait = Duration::from_secs(3);
+				loop {
+					match node.register().await {
+						Ok(id) => {
+							tracing::info!(id = %id.grouped(), "registered with the relay");
+							// Keep the access key an authenticated relay issued.
+							if let Some(key) = node.issued_relay_key().await {
+								let relay = config.core.relay.clone();
+								config.core.set_relay_key(&relay, Some(key));
+								if let Err(e) = config.save() {
+									tracing::warn!(error = %e, "could not save the relay access key");
+								}
+							}
+							if let Some(d) = &discovery {
+								d.set_id(Some(id)).await;
+							}
+							let _ = reg_tx.send(Some(id.0));
+							events(HostEvent::Registered { id: id.0 });
+							break;
+						}
+						Err(e) => {
+							let fatal = matches!(
+								e,
+								ConnError::RelayAuthRequired { .. } | ConnError::RelayAuthFailed | ConnError::IncompatibleVersion
+							);
+							tracing::warn!(error = %e, fatal, "relay registration failed");
+							events(HostEvent::RegisterFailed { error: e.to_string(), fatal });
+							if fatal {
+								return;
+							}
+							tokio::time::sleep(wait).await;
+							wait = (wait * 2).min(Duration::from_secs(12));
+						}
+					}
+				}
+				// The relay restarted and handed out a new ID / speaks a newer protocol now.
+				let id_changed = node.id_changed_handle();
+				let version_error = node.version_error_handle();
+				let weak = Arc::downgrade(&node);
+				drop(node);
+				loop {
+					tokio::select! {
+						_ = id_changed.notified() => {
+							let Some(node) = weak.upgrade() else { return };
+							if let Some(id) = node.self_id().await {
+								if let Some(d) = &discovery {
+									d.set_id(Some(id)).await;
+								}
+								let _ = reg_tx.send(Some(id.0));
+								events(HostEvent::Registered { id: id.0 });
+							}
+						}
+						_ = version_error.notified() => {
+							if weak.upgrade().is_none() {
+								return;
+							}
+							let _ = reg_tx.send(None);
+							events(HostEvent::RegisterFailed {
+								error: "the relay speaks a newer protocol version: update this host".into(),
+								fatal: true,
+							});
+							return;
+						}
+					}
+				}
+			}
+		}));
+
+		Ok(Host { shared, node, discovery, tasks, registered })
+	}
+
+	/// The relay ID, once registered.
+	pub fn id(&self) -> Option<u32> {
+		*self.registered.borrow()
+	}
+
+	/// Wait until the relay assigned an ID (`None` on timeout).
+	pub async fn wait_registered(&self, timeout: Duration) -> Option<u32> {
+		let mut rx = self.registered.clone();
+		tokio::time::timeout(timeout, async move {
+			loop {
+				if let Some(id) = *rx.borrow_and_update() {
+					return Some(id);
+				}
+				if rx.changed().await.is_err() {
+					return None;
+				}
+			}
+		})
+		.await
+		.ok()
+		.flatten()
+	}
+
+	/// The node's bound UDP address (clients can connect to `ip:port` directly).
+	pub fn local_addr(&self) -> Option<SocketAddr> {
+		self.node.local_addr().ok()
+	}
+
+	/// The node's static public key (what clients pin).
+	pub fn public_key(&self) -> [u8; 32] {
+		self.node.public_key()
+	}
+
+	/// The current one-time password (empty = none).
+	pub fn one_time_password(&self) -> String {
+		self.shared.gate.otp()
+	}
+
+	/// One-time passwords on (a new one is reported) or off (an empty one is reported; none is accepted).
+	pub fn set_one_time_password(&self, on: bool) {
+		self.shared.gate.set_otp_enabled(on);
+	}
+
+	/// Replace the one-time password now (reported through [`HostEvent::OneTimePassword`]).
+	pub fn new_one_time_password(&self) {
+		self.shared.gate.rotate_otp();
+	}
+
+	/// Change the access settings for connections from now on (the settings screen changed).
+	pub fn set_access(&self, unattended: bool, connect_password: &str, totp_secret: &str) {
+		// New rules: nobody rides on an earlier verdict.
+		self.shared.preauth_clear();
+		*self.shared.policy.lock().unwrap() = Policy {
+			unattended,
+			connect_password: connect_password.to_string(),
+			totp_secret: totp_secret.to_string(),
+		};
+		if let Some(d) = &self.discovery {
+			d.set_paused(unattended);
+		}
+	}
+
+	/// Paired devices were forgotten: no reconnect grace either.
+	pub fn forget_grace(&self) {
+		self.shared.preauth_clear();
+	}
+
+	/// Counters of the video path (keyframes, RFI) since the host started.
+	pub fn counters(&self) -> Arc<StreamCounters> {
+		self.shared.counters.clone()
+	}
+
+	/// How many clients are connected (accepted sessions).
+	pub fn sessions(&self) -> usize {
+		self.shared.sessions.lock().unwrap().len()
+	}
+
+	/// Disconnect one client (it is sent `Bye`).
+	pub fn kick(&self, session: u64) {
+		if let Some(k) = self.shared.sessions.lock().unwrap().get(&session) {
+			k.notify_one();
+		}
+	}
+
+	/// A side-channel message to one client (a chat line, clipboard text).
+	pub fn say(&self, session: u64, msg: pulsar_core::service::DataMsg) {
+		if let Some((out, _)) = self.shared.links.lock().unwrap().get(&session) {
+			let _ = out.try_send(msg);
+		}
+	}
+
+	/// Take the controls away from one client (it keeps watching) or give them back.
+	pub fn set_blocked(&self, session: u64, blocked: bool) {
+		if let Some((_, b)) = self.shared.links.lock().unwrap().get(&session) {
+			b.store(blocked, std::sync::atomic::Ordering::SeqCst);
+		}
+	}
+
+	/// Disconnect every client.
+	pub fn kick_all(&self) {
+		for k in self.shared.sessions.lock().unwrap().values() {
+			k.notify_one();
+		}
+	}
+
+	/// Go offline: every client is told `Bye`, captures close, the node is dropped.
+	pub async fn stop(self) {
+		if let Some(d) = &self.discovery {
+			d.set_id(None).await;
+			d.set_paused(true);
+		}
+		self.kick_all();
+		// Let the sessions say goodbye and close their captures.
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+		while self.sessions() > 0 && tokio::time::Instant::now() < deadline {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		for t in &self.tasks {
+			t.abort();
+		}
+	}
+}
+
+/// Run a host until the process ends: the simple entry point. Returns only when the host
+/// cannot start. Status goes to `events` (registered ID, sessions, errors).
+pub async fn run(config: HostConfig, backends: Backends, events: EventSink) -> Result<(), HostError> {
+	let _host = Host::start(config, backends, events, HostExtras::default()).await?;
+	std::future::pending::<()>().await;
+	Ok(())
+}

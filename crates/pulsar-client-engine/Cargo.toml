@@ -1,0 +1,22 @@
+[package]
+name = "pulsar-client-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Portable, headless Pulsar client: connect, authenticate, request a stream, depacketize, repair (NACK / FEC / RFI), adapt, deliver access units and Opus packets, send input. Rust API + a small C ABI."
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+pulsar-core.workspace = true
+pulsar-rtp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

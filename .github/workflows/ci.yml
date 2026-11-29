@@ -1,0 +1,107 @@
+name: CI
+
+# Pull requests run this on its own. A push to main runs it as part of the main pipeline
+# (release.yml), next to the release build: a failure there stops the whole run and nothing is
+# published.
+#
+# The Rust workspaces use pulsar-core as a PATH dependency (../pulsar-core): every job checks this
+# repo out into `embedded/` and PulsarDesk/pulsar-core (main) next to it into `pulsar-core/`.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: write # stop the whole run when a job fails (last step of each job)
+
+# A newer push to a PR replaces its running check. Inside the main pipeline the group is the
+# run itself.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Host-side tests: the portable engines, the console UI (with its snapshot run), the payload's
+  # host-testable code. No PS5 toolchain needed.
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: embedded
+      - uses: actions/checkout@v4
+        with:
+          repository: PulsarDesk/pulsar-core
+          path: pulsar-core
+      - name: 'Install Linux deps (pulsar-core needs udev, GStreamer, xkbcommon)'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev build-essential libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            embedded -> target
+            embedded/ps5 -> target
+      - name: Workspace tests
+        working-directory: embedded
+        run: cargo test --workspace
+      - name: Payload tests (ps5 workspace, host-testable parts)
+        working-directory: embedded/ps5
+        run: cargo test -p pulsar-ps5-host
+
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
+
+  # The title's C code on the host: tiling, font, log, pad logic, colour conversion, the simulator.
+  c:
+    name: Title C tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Tests (ASan + UBSan)
+        env:
+          HOST_CC: clang
+        run: bash app/tools/test.sh
+
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
+
+  audit:
+    name: Security audit (RustSec)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      # cargo-audit directly (as in pulsar-desktop). Fails only on vulnerabilities, not warnings.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit (workspace)
+        run: cargo audit
+      - name: cargo audit (ps5 workspace)
+        working-directory: ps5
+        run: cargo audit
+
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}

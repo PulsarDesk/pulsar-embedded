@@ -1,0 +1,9 @@
+{
+	"name": "pulsar-embedded-ci",
+	"private": true,
+	"license": "GPL-3.0-or-later",
+	"description": "CI tooling only: the Tauri signer that signs the PS5 updater manifest (release.yml).",
+	"devDependencies": {
+		"@tauri-apps/cli": "^2.12.3"
+	}
+}

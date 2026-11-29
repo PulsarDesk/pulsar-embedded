@@ -1,0 +1,79 @@
+// Pulsar PS5 title: FSR 1 RCAS (robust contrast-adaptive sharpening, AMD FidelityFX, MIT: shaders/ffx/) on the GPU,
+// into the console's tiled scan-out buffer, with the UI layer on top. GPL-3.0-or-later (this file).
+//
+// Reads EASU's output (row-linear RGBA8, dw x dh) placed at dx, dy on the screen; black around it; the UI layer
+// blended as in frame.comp. One invocation writes 4 pixels of one row (16 bytes of the tiled layout).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Target { uvec4 target[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Params {
+	uint width, height;        // the screen
+	uint dx, dy, dw, dh;       // where the upscaled picture is
+	uint sstride;              // its row length in pixels
+	uint ox, oy, ow, oh;       // the UI layer's rectangle (ow = 0: none)
+	uint ostride, uw, uh;      // the UI layer's row length and size
+	uvec4 con;                 // FsrRcasCon (word 16)
+} p;
+layout(std430, set = 0, binding = 3) readonly buffer Overlay { uint overlay[]; };
+
+#include "ui_layer.glsl"
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx/ffx_a.h"
+
+#define FSR_RCAS_F 1
+AF4 FsrRcasLoadF(ASU2 q) {
+	int x = clamp(q.x, 0, int(p.dw) - 1), y = clamp(q.y, 0, int(p.dh) - 1);
+	uint c = src[uint(y) * p.sstride + uint(x)];
+	return AF4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), 255.0) * (1.0 / 255.0);
+}
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#include "ffx/ffx_fsr1.h"
+
+uint blend8(uint px, uint o) {
+	uint a = o >> 24;
+	if (a == 0u) return px;
+	uint outp = 0xff000000u;
+	for (uint i = 0u; i < 24u; i += 8u) {
+		uint v = ((o >> i) & 0xffu) * a + ((px >> i) & 0xffu) * (255u - a) + 128u;
+		outp |= ((v + (v >> 8)) >> 8) << i;
+	}
+	return outp;
+}
+
+uint pixel(uint x, uint y) {
+	uint px = 0xff000000u;
+	if (x >= p.dx && x < p.dx + p.dw && y >= p.dy && y < p.dy + p.dh) {
+		AF1 r, g, b;
+		FsrRcasF(r, g, b, AU2(x - p.dx, y - p.dy), p.con);
+		uvec3 v = uvec3(clamp(AF3(r, g, b), AF3_(0.0), AF3_(1.0)) * 255.0 + 0.5);
+		px = v.r | (v.g << 8) | (v.b << 16) | 0xff000000u;
+	}
+	if (p.ow != 0u && x >= p.ox && x < p.ox + p.ow && y >= p.oy && y < p.oy + p.oh) px = blend8(px, ui_at(x, y, p.width, p.height, p.uw, p.uh, p.ostride, true));
+	return px;
+}
+
+uint micro_offset(uint mx, uint my) {
+	uint x3 = mx & 1u, x4 = (mx >> 1) & 1u, x5 = (mx >> 2) & 1u, x6 = (mx >> 3) & 1u;
+	uint y3 = my & 1u, y4 = (my >> 1) & 1u, y5 = (my >> 2) & 1u, y6 = (my >> 3) & 1u;
+	return ((x3 ^ y3) << 8) | ((x4 ^ y4) << 9) | ((x6 ^ y5) << 10) | ((x5 ^ y6) << 11) | (y3 << 12) | (x4 << 13) |
+	       (y6 << 14) | (x6 << 15);
+}
+
+void main() {
+	uint groups_per_row = p.width >> 2;
+	uint id = gl_GlobalInvocationID.x;
+	uint y = id / groups_per_row;
+	if (y >= p.height) return;
+	uint x = (id % groups_per_row) << 2;
+	uint blocks_per_row = (p.width + 127u) >> 7;
+	uint block = (y >> 7) * blocks_per_row + (x >> 7);
+	uint inner = ((y & 7u) << 4) | (((x >> 2) & 1u) << 7);
+	uint offset = block * 65536u + micro_offset((x >> 3) & 15u, (y >> 3) & 15u) + inner;
+	target[offset >> 4] = uvec4(pixel(x, y), pixel(x + 1u, y), pixel(x + 2u, y), pixel(x + 3u, y));
+}

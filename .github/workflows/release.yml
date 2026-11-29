@@ -1,0 +1,176 @@
+name: Main pipeline
+
+# The one pipeline of a push to `main`. In parallel: CI (ci.yml: host-side tests, the title's C
+# tests, RustSec audit) and the PS5 release build below. Any job that fails stops the whole run
+# (its last step cancels it), and `publish` runs only when CI and the build passed — a red check
+# can never reach the in-app updater.
+#
+# Release: semantic-release computes the next version from Conventional Commits and creates a git
+# TAG + GitHub Release ONLY — it never commits back to the repo (no @semantic-release/git plugin).
+# The version it computes is stamped into the build (the payload's PULSAR_VERSION, the title's
+# param.json contentVersion), not committed.
+#
+# Release assets:
+#   pulsar-ps5-v<version>.zip   the application folder PPSA78572/ (manual install)
+#   host.elf                    the payload alone (host without the app)
+#   app__<path>                 every file of the application folder, for the in-app updater
+#   update.json, update.json.sig  the updater's manifest and its signature
+# The updater reads https://github.com/<repo>/releases/latest/download/update.json (+ .sig).
+#
+# Signing (required: no unsigned update is ever published): repo secrets
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# (the Tauri / minisign signer, as pulsar-desktop's updater; the public key is built into the payload).
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: write # a failed job cancels the run
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: write
+
+  # 1. Decide the next version from Conventional Commits WITHOUT creating a tag or release yet
+  #    (dry-run). No release due → nothing downstream builds.
+  prepare:
+    name: Prepare (version)
+    runs-on: ubuntu-24.04
+    outputs:
+      published: ${{ steps.semrel.outputs.new_release_published }}
+      version: ${{ steps.semrel.outputs.new_release_version }}
+      tag: ${{ steps.semrel.outputs.new_release_git_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute next version (dry-run — creates NO tag or release)
+        id: semrel
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          dry_run: true
+          extra_plugins: |
+            conventional-changelog-conventionalcommits@^9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
+
+  # 2. Build the payload and the title with the PS5 payload SDK, stamped with the computed version.
+  build:
+    name: Build PS5 (payload + app)
+    needs: prepare
+    if: ${{ needs.prepare.outputs.published == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: embedded
+      - uses: actions/checkout@v4
+        with:
+          repository: PulsarDesk/pulsar-core
+          path: pulsar-core
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache the PS5 toolchain downloads and the std build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pulsar-ps5-opus
+            ~/.cache/pulsar-ps5-target
+          key: ps5-${{ runner.os }}-${{ hashFiles('embedded/ps5/Cargo.lock', 'embedded/ps5sys/**') }}
+          restore-keys: ps5-${{ runner.os }}-
+      - name: PS5 toolchain (LLVM 21, payload SDK, nightly + rust-src, title tools, libopus)
+        run: bash embedded/tools/ci/setup-ps5-toolchain.sh
+      - name: Build and package v${{ needs.prepare.outputs.version }}
+        run: bash embedded/tools/ci/build-release.sh "${{ needs.prepare.outputs.version }}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-release
+          path: dist/
+          if-no-files-found: error
+
+      - name: Stop the whole run (a job failed)
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel ${{ github.run_id }} -R ${{ github.repository }}
+
+  # 3. Tag + release, then the assets and the signed updater manifest.
+  publish:
+    name: Publish release
+    needs: [ci, prepare, build]
+    if: ${{ needs.ci.result == 'success' && needs.prepare.outputs.published == 'true' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+      - name: Install the signer (@tauri-apps/cli)
+        run: bun install --frozen-lockfile
+      - name: Signing key present (never publish an unsigned update)
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then echo "TAURI_SIGNING_PRIVATE_KEY is not set" >&2; exit 1; fi
+      - name: Download the build
+        uses: actions/download-artifact@v4
+        with:
+          name: ps5-release
+          path: dist
+      - name: semantic-release (create tag + GitHub release, no commit-back)
+        id: semrel
+        uses: cycjimmy/semantic-release-action@v4
+        with:
+          extra_plugins: |
+            conventional-changelog-conventionalcommits@^9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: The released version is the one that was built
+        if: steps.semrel.outputs.new_release_published == 'true'
+        run: |
+          test "${{ steps.semrel.outputs.new_release_version }}" = "${{ needs.prepare.outputs.version }}"
+      - name: Updater manifest (update.json) and its signature
+        if: steps.semrel.outputs.new_release_published == 'true'
+        env:
+          NOTES: ${{ steps.semrel.outputs.new_release_notes }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          VERSION="${{ steps.semrel.outputs.new_release_version }}"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${{ steps.semrel.outputs.new_release_git_tag }}"
+          printf '%s\n' "${NOTES:-Pulsar for PS5 $VERSION}" > notes.md
+          python3 tools/ci/make-update.py dist "$VERSION" "$BASE" notes.md > dist/update.json
+          cat dist/update.json
+          bunx tauri signer sign dist/update.json
+          test -s dist/update.json.sig
+      - name: Attach the assets to the release
+        if: steps.semrel.outputs.new_release_published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          mapfile -t files < <(find dist -type f)
+          printf '%s\n' "${files[@]}"
+          gh release upload "${{ steps.semrel.outputs.new_release_git_tag }}" "${files[@]}" --clobber

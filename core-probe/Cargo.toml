@@ -1,0 +1,24 @@
+[package]
+name = "pulsar-ps5-core-probe"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Does pulsar-core itself (relay registration, heartbeat) run on the PS5?
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+pulsar-core = { path = "../../pulsar-core/crates/pulsar-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+
+[patch.crates-io]
+# Same vendored copy pulsar-core's workspace patches in (RUSTSEC-2026-0253).
+reed-solomon-erasure = { path = "../../pulsar-core/crates/reed-solomon-erasure" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

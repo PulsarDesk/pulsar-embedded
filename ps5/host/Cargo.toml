@@ -1,0 +1,42 @@
+[package]
+name = "pulsar-ps5-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pulsar host for the PS5: a plain ELF payload that streams the console's screen and takes remote input."
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ps5-avcap = { path = "../avcap" }
+# The app's brain and the terminal protocol are portable (the simulator in ps5/sim runs them on a PC).
+pulsar-rtp = { path = "../../crates/pulsar-rtp" }
+pulsar-client-engine = { path = "../../crates/pulsar-client-engine" }
+pulsar-console-ui = { path = "../../crates/pulsar-console-ui" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
+serde_json = "1"
+# The host's two-factor secret.
+rand = "0.10"
+# The installed games' icons, made small for a client's game cards.
+png = "0.18"
+jpeg-encoder = "0.7"
+# The pictures hosts send of themselves (PNG or JPEG).
+jpeg-decoder = { version = "0.3", default-features = false }
+# Updates from the GitHub releases of PulsarDesk/pulsar-embedded: HTTPS (rustls, bundled roots), the release's
+# minisign signature (Ed25519 over BLAKE2b-512, as the Tauri signer writes it) and each file's SHA-256.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+ed25519-dalek = { version = "2", default-features = false }
+blake2 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# The console's half: capture, virtual controllers, the host engine on them.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+ps5-input = { path = "../../crates/ps5-input", features = ["pulsar"] }
+pulsar-host-engine = { path = "../../crates/pulsar-host-engine" }
+# Settings › Network › Run a relay on this PS5 (the same relay the desktop app can run).
+pulsar-relay = { git = "https://github.com/PulsarDesk/relay" }

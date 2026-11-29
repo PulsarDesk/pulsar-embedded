@@ -1,0 +1,12 @@
+[package]
+name = "pulsar-rtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Pulsar RTP: H.264 / H.265 / AV1 video and Opus audio packetizer + depacketizer, wire-compatible with the Pulsar desktop host and the desktop / mobile clients. Pure Rust, std only."
+
+# No dependencies on purpose: this crate builds for every target the engines run on
+# (incl. the PS5's FreeBSD-like target) and is the reference for the wire format.
+[dependencies]

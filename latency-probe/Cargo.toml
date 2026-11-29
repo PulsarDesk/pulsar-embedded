@@ -1,0 +1,20 @@
+[package]
+name = "pulsar-ps5-latency-probe"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Latency lab for the Avcap2 host path: read strategies (poll / spin / blocking / predictive),
+# the service's own frame-age word, HEVC reference-frame invalidation, bitrate above the
+# opening rate, timing 2. Results: /data/pulsar-ps5/latency.log (+ rfi-*.h265, rfi.csv).
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

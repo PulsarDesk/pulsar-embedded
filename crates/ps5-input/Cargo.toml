@@ -1,0 +1,32 @@
+[package]
+name = "ps5-input"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Pulsar contributors"]
+rust-version = "1.88"
+publish = false
+description = "Pulsar on the PS5: the console's virtual DualSense, keyboard and mouse (ioctls on /dev/hid), the users they belong to, and what games send back. Written from docs/spec/virtual-input.md."
+
+[features]
+default = []
+# `from_pulsar`: Pulsar's input events -> these devices. Pulls in pulsar-core; the base crate has no dependencies
+# besides libc on the console.
+pulsar = ["dep:pulsar-core"]
+
+[dependencies]
+pulsar-core = { path = "../../../pulsar-core/crates/pulsar-core", optional = true }
+
+# The console only (the PS5 target is `target_os = "freebsd"`). Every other OS builds the stub in src/sys.rs.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc = "0.2"
+
+# Standalone on purpose: the workspace in ../../Cargo.toml lists the portable engines only, and this crate is neither
+# a member nor excluded there. An empty table makes this manifest its own root so cargo builds it from here.
+[workspace]
+
+# Only read while this manifest is the root (feature `pulsar`): the vendored copies pulsar-core's own workspace
+# patches in. A workspace that takes this crate in as a member has to carry them itself.
+[patch.crates-io]
+vigem-client = { path = "../../../pulsar-core/crates/vigem-client" }
+reed-solomon-erasure = { path = "../../../pulsar-core/crates/reed-solomon-erasure" }

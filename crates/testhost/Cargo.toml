@@ -1,0 +1,23 @@
+[package]
+name = "testhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Headless Pulsar test host: streams an Annex-B elementary stream from a file through the host engine."
+publish = false
+
+[dependencies]
+pulsar-host-engine.workspace = true
+pulsar-core.workspace = true
+pulsar-rtp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+pulsar-client-engine.workspace = true
+pulsar-relay.workspace = true

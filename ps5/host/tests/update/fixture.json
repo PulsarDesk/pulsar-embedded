@@ -1,0 +1,9 @@
+{
+  "version": "0.2.0",
+  "notes": "## 0.2.0\n\n### Features\n\n* **capture:** HDR from Windows hosts on any GPU ([abc1234](https://example.invalid))\n* the quit button\n",
+  "archive": { "name": "pulsar-ps5-v0.2.0.zip", "size": 123, "sha256": "00" },
+  "files": [
+    { "name": "eboot.bin", "install": "eboot.bin", "size": 1, "sha256": "aa" },
+    { "name": "host.elf", "install": "payloads/host.elf", "size": 2, "sha256": "bb" }
+  ]
+}

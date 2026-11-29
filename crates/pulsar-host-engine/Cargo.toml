@@ -1,0 +1,19 @@
+[package]
+name = "pulsar-host-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Portable, headless Pulsar host: owns the Node, accepts and authenticates sessions, answers caps, streams a backend's encoded frames (RTP, FEC, pacing, NACK, RFI) and forwards input. Backends are traits."
+
+[dependencies]
+pulsar-core.workspace = true
+pulsar-rtp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

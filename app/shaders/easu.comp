@@ -1,0 +1,52 @@
+// Pulsar PS5 title: FSR 1 EASU (edge-adaptive upscaling, AMD FidelityFX, MIT: shaders/ffx/) on the GPU.
+// GPL-3.0-or-later (this file); ffx_a.h / ffx_fsr1.h keep their MIT licence.
+//
+// The source picture (row-linear RGBA8, already converted from NV12 by frame.comp) upscaled to the destination size
+// (row-linear RGBA8). The texture gathers EASU asks for are made from buffer reads (edge texels repeat).
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Params {
+	uint sw, sh, sstride; // the source picture, its row length in pixels
+	uint dw, dh, dstride; // the destination
+	uint pad0, pad1;
+	uvec4 con0, con1, con2, con3; // FsrEasuCon
+} p;
+
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx/ffx_a.h"
+
+AF3 texel(int x, int y) {
+	x = clamp(x, 0, int(p.sw) - 1);
+	y = clamp(y, 0, int(p.sh) - 1);
+	uint c = src[uint(y) * p.sstride + uint(x)];
+	return AF3(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u)) * (1.0 / 255.0);
+}
+
+// textureGather order around p (normalised): (x0, y1), (x1, y1), (x1, y0), (x0, y0).
+AF4 gather(AF2 q, int c) {
+	AF2 t = q * AF2(float(p.sw), float(p.sh)) - AF2_(0.5);
+	int x0 = int(floor(t.x)), y0 = int(floor(t.y));
+	return AF4(texel(x0, y0 + 1)[c], texel(x0 + 1, y0 + 1)[c], texel(x0 + 1, y0)[c], texel(x0, y0)[c]);
+}
+
+#define FSR_EASU_F 1
+AF4 FsrEasuRF(AF2 q) { return gather(q, 0); }
+AF4 FsrEasuGF(AF2 q) { return gather(q, 1); }
+AF4 FsrEasuBF(AF2 q) { return gather(q, 2); }
+#include "ffx/ffx_fsr1.h"
+
+void main() {
+	uint id = gl_GlobalInvocationID.x;
+	uint y = id / p.dw, x = id % p.dw;
+	if (y >= p.dh) return;
+	AF3 c;
+	FsrEasuF(c, AU2(x, y), p.con0, p.con1, p.con2, p.con3);
+	uvec3 v = uvec3(clamp(c, AF3_(0.0), AF3_(1.0)) * 255.0 + 0.5);
+	dst[y * p.dstride + x] = v.r | (v.g << 8) | (v.b << 16) | 0xff000000u;
+}

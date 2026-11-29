@@ -1,0 +1,19 @@
+[package]
+name = "testclient"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Headless Pulsar test client: connects to a host, records the stream and its statistics."
+publish = false
+
+[dependencies]
+pulsar-client-engine.workspace = true
+pulsar-core.workspace = true
+pulsar-rtp.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

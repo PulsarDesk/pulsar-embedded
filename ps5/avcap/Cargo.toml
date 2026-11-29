@@ -1,0 +1,10 @@
+[package]
+name = "ps5-avcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PS5 hardware capture (Avcap2): the composited screen as H.264 / HEVC, game audio as Opus."
+
+[dependencies]
+libc = "0.2"

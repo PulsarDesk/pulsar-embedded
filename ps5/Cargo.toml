@@ -1,0 +1,22 @@
+# PS5-only crates (hardware backends, the host payload, the app's Rust half). Built for the PS5
+# target with ps5sys/build-elf.sh; they compile to empty shells on other systems.
+[workspace]
+resolver = "2"
+members = ["avcap", "captest", "host", "inputtest", "sim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Pulsar contributors"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# pulsar-core's own workspace patches (they only apply from the root manifest of a build).
+[patch.crates-io]
+vigem-client = { path = "../../pulsar-core/crates/vigem-client" }
+reed-solomon-erasure = { path = "../../pulsar-core/crates/reed-solomon-erasure" }

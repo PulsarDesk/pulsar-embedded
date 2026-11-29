@@ -1,0 +1,26 @@
+# Build outputs (every Cargo target dir, the title's build and output folders)
+target/
+target-*/
+**/out/
+app/build/
+app/out-llvm18/
+app/payloads/
+testclient-out/
+
+# Recorded streams, logs, generated pictures
+*.h265
+*.h264
+*.264
+*.265
+*.log
+*.elf
+*.elf.debug
+*.pie
+crates/pulsar-console-ui/snapshots/
+
+# Tooling caches
+node_modules/
+.cargo/config.toml
+__pycache__/
+*.pyc
+.DS_Store

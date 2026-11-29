@@ -1,0 +1,15 @@
+[package]
+name = "ps5-inputtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Console test of ps5-input: a virtual DualSense presses buttons, the capture shows what happened."
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+ps5-avcap = { path = "../avcap" }
+ps5-input = { path = "../../crates/ps5-input" }

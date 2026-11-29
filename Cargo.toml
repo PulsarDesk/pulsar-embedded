@@ -1,0 +1,43 @@
+# Pulsar PS5 port — the portable engines (host + client) and their test tools.
+#
+# The PS5-specific crates (capture, input, host.elf, the app) and the research payloads
+# (probe, avcap-probe, core-probe, latency-probe) are NOT members: they build for the PS5
+# target with their own manifests. Add a new crate under crates/ to `members` here, or to
+# `exclude`, or cargo refuses to build it ("believes it's in a workspace when it's not").
+[workspace]
+resolver = "2"
+members = [
+	"crates/pulsar-rtp",
+	"crates/pulsar-host-engine",
+	"crates/pulsar-client-engine",
+	"crates/testclient",
+	"crates/testhost",
+	"crates/pulsar-console-ui",
+]
+exclude = ["probe", "avcap-probe", "core-probe", "latency-probe", "ps5", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Pulsar contributors"]
+rust-version = "1.88"
+
+[workspace.dependencies]
+pulsar-core = { path = "../pulsar-core/crates/pulsar-core" }
+pulsar-rtp = { path = "crates/pulsar-rtp" }
+pulsar-host-engine = { path = "crates/pulsar-host-engine" }
+pulsar-client-engine = { path = "crates/pulsar-client-engine" }
+# Dev-only: the in-process relay of the integration tests (as pulsar-core's own tests).
+pulsar-relay = { git = "https://github.com/PulsarDesk/relay" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.10"
+
+# The same vendored copies pulsar-core's own workspace patches in.
+[patch.crates-io]
+vigem-client = { path = "../pulsar-core/crates/vigem-client" }
+reed-solomon-erasure = { path = "../pulsar-core/crates/reed-solomon-erasure" }

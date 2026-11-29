@@ -1,0 +1,27 @@
+[package]
+name = "pulsar-ps5-probe"
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Feasibility probe: does Rust std + tokio + pulsar-core's crypto stack run as a PS5 ELF payload?
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+chacha20poly1305 = "0.11"
+sha2 = "0.11"
+getrandom = "0.3"
+libc = "0.2"
+mio = { version = "1", features = ["os-poll", "net"] }
+reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false

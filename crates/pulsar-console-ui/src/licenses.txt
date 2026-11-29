@@ -1,0 +1,133 @@
+adler2	2.0.1	0BSD OR MIT OR Apache-2.0
+aead	0.6.1	MIT OR Apache-2.0
+ahash	0.8.15	MIT OR Apache-2.0
+allocator-api2	0.2.22	MIT OR Apache-2.0
+AMD FidelityFX Super Resolution 1 (FSR 1)	1.0	MIT
+anstream	1.0.0	MIT OR Apache-2.0
+anstyle	1.0.14	MIT OR Apache-2.0
+anstyle-parse	1.0.0	MIT OR Apache-2.0
+anstyle-query	1.1.5	MIT OR Apache-2.0
+anyhow	1.0.105	MIT OR Apache-2.0
+bincode	1.3.3	MIT
+bitflags	2.13.2	MIT OR Apache-2.0
+block-buffer	0.10.4	MIT OR Apache-2.0
+block-buffer	0.12.1	MIT OR Apache-2.0
+bytes	1.12.2	MIT
+cfg-if	1.0.5	MIT OR Apache-2.0
+chacha20	0.10.2	MIT OR Apache-2.0
+chacha20poly1305	0.11.0	Apache-2.0 OR MIT
+cipher	0.5.2	MIT OR Apache-2.0
+clap	4.6.10	MIT OR Apache-2.0
+clap_builder	4.6.10	MIT OR Apache-2.0
+clap_derive	4.6.9	MIT OR Apache-2.0
+clap_lex	1.1.2	MIT OR Apache-2.0
+cmov	0.5.4	Apache-2.0 OR MIT
+colorchoice	1.0.5	MIT OR Apache-2.0
+const-oid	0.10.3	Apache-2.0 OR MIT
+core_maths	0.1.1	MIT
+cpufeatures	0.2.17	MIT OR Apache-2.0
+cpufeatures	0.3.1	MIT OR Apache-2.0
+crc32fast	1.5.6	MIT OR Apache-2.0
+crypto-common	0.1.7	MIT OR Apache-2.0
+crypto-common	0.2.2	MIT OR Apache-2.0
+ctutils	0.4.8	Apache-2.0 OR MIT
+curve25519-dalek	4.1.3	BSD-3-Clause
+curve25519-dalek	5.0.0	BSD-3-Clause
+curve25519-dalek-derive	0.1.1	MIT OR Apache-2.0
+digest	0.10.7	MIT OR Apache-2.0
+digest	0.11.3	MIT OR Apache-2.0
+equivalent	1.0.3	Apache-2.0 OR MIT
+fdeflate	0.3.7	MIT OR Apache-2.0
+flate2	1.1.11	MIT OR Apache-2.0
+foldhash	0.1.5	Zlib
+foldhash	0.2.0	Zlib
+fontdue	0.9.5	MIT OR Apache-2.0 OR Zlib
+generic-array	0.14.7	MIT
+getrandom	0.2.17	MIT OR Apache-2.0
+getrandom	0.4.3	MIT OR Apache-2.0
+Golos Text (font)		OFL-1.1
+Hanken Grotesk (font)		OFL-1.1
+hashbrown	0.15.5	MIT OR Apache-2.0
+hashbrown	0.17.2	MIT OR Apache-2.0
+heck	0.5.0	MIT OR Apache-2.0
+hkdf	0.12.4	MIT OR Apache-2.0
+hmac	0.12.1	MIT OR Apache-2.0
+hmac	0.13.0	MIT OR Apache-2.0
+hybrid-array	0.4.15	MIT OR Apache-2.0
+if-addrs	0.15.0	MIT OR BSD-3-Clause
+inout	0.2.6	MIT OR Apache-2.0
+instant	0.1.13	BSD-3-Clause
+is_terminal_polyfill	1.70.2	MIT OR Apache-2.0
+itoa	1.0.19	MIT OR Apache-2.0
+jpeg-decoder	0.3.2	MIT OR Apache-2.0
+jpeg-encoder	0.7.1	(MIT OR Apache-2.0) AND IJG
+lazy_static	1.5.1	MIT OR Apache-2.0
+libc	0.2.191	MIT OR Apache-2.0
+libm	0.2.16	MIT
+libopus	1.5.2	BSD-3-Clause
+lock_api	0.4.14	MIT OR Apache-2.0
+log	0.4.35	MIT OR Apache-2.0
+lru	0.18.5	MIT
+matchers	0.2.0	MIT
+memchr	2.8.3	Unlicense OR MIT
+miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0
+miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0
+mio	1.2.5	MIT
+nu-ansi-term	0.50.3	MIT
+once_cell	1.21.4	MIT OR Apache-2.0
+parking_lot	0.11.2	Apache-2.0 OR MIT
+parking_lot_core	0.8.6	Apache-2.0 OR MIT
+pin-project-lite	0.2.18	Apache-2.0 OR MIT
+png	0.18.1	MIT OR Apache-2.0
+poly1305	0.9.1	Apache-2.0 OR MIT
+proc-macro2	1.0.107	MIT OR Apache-2.0
+PS5 payload SDK		GPL-3.0
+qrcode	0.14.1	MIT OR Apache-2.0
+quote	1.0.47	MIT OR Apache-2.0
+rand	0.10.4	MIT OR Apache-2.0
+rand_core	0.10.1	MIT OR Apache-2.0
+rand_core	0.6.4	MIT OR Apache-2.0
+regex-automata	0.4.19	MIT OR Apache-2.0
+regex-syntax	0.8.12	MIT OR Apache-2.0
+scopeguard	1.2.0	MIT OR Apache-2.0
+serde	1.0.229	MIT OR Apache-2.0
+serde_bytes	0.11.19	MIT OR Apache-2.0
+serde_core	1.0.229	MIT OR Apache-2.0
+serde_derive	1.0.229	MIT OR Apache-2.0
+serde_json	1.0.154	MIT OR Apache-2.0
+sha1	0.11.0	MIT OR Apache-2.0
+sha2	0.10.9	MIT OR Apache-2.0
+sha2	0.11.2	MIT OR Apache-2.0
+sharded-slab	0.1.7	MIT
+simd-adler32	0.3.10	MIT
+smallvec	1.16.6	MIT OR Apache-2.0
+socket2	0.6.5	MIT OR Apache-2.0
+Space Grotesk (font)		OFL-1.1
+spake2	0.4.0	MIT OR Apache-2.0
+spin	0.9.9	MIT
+strsim	0.11.1	MIT
+subtle	2.6.1	BSD-3-Clause
+syn	2.0.119	MIT OR Apache-2.0
+syn	3.0.10	MIT OR Apache-2.0
+sys-locale	0.3.2	MIT OR Apache-2.0
+thiserror	2.0.21	MIT OR Apache-2.0
+thiserror-impl	2.0.21	MIT OR Apache-2.0
+thread_local	1.1.10	MIT OR Apache-2.0
+tokio	1.54.1	MIT
+tokio-macros	2.7.2	MIT
+tracing	0.1.44	MIT
+tracing-attributes	0.1.31	MIT
+tracing-core	0.1.36	MIT
+tracing-log	0.2.0	MIT
+tracing-subscriber	0.3.23	MIT
+ttf-parser	0.25.1	MIT OR Apache-2.0
+typenum	1.20.1	MIT OR Apache-2.0
+u_vga16 bitmap font (Lat15-VGA16, console-setup)		MIT
+unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0
+universal-hash	0.6.1	MIT OR Apache-2.0
+utf8parse	0.2.2	Apache-2.0 OR MIT
+whoami	2.1.3	Apache-2.0 OR BSL-1.0 OR MIT
+x25519-dalek	3.0.0	BSD-3-Clause
+zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT
+zeroize	1.9.2	Apache-2.0 OR MIT
+zmij	1.0.23	MIT

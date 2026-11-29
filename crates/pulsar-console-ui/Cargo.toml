@@ -1,0 +1,20 @@
+[package]
+name = "pulsar-console-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Pulsar console UI: controller-first UI state machine and software renderer (RGBA framebuffer) for the PS5 app. Portable, deterministic, no I/O."
+publish = false
+
+# Pure Rust only: this crate also builds for the PS5 target (FreeBSD-like, emulated TLS,
+# panic = abort). Nothing here may link C or touch the OS.
+[dependencies]
+fontdue = "0.9"
+# The two-factor setup's QR code (modules only, no image renderer).
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+# Snapshot PNGs only (examples/snapshots.rs).
+png = "0.17"

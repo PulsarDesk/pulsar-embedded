@@ -1,0 +1,4 @@
+# build outputs (build.sh, tools/test.sh)
+/build/
+/out/
+/out-llvm18/
