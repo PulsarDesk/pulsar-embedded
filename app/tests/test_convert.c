@@ -87,7 +87,7 @@ int main(void)
 		srand(7);
 		for (size_t i = 0; i < (size_t)pitch * 1088; i++) luma[i] = (uint8_t)rand();
 		for (size_t i = 0; i < (size_t)pitch * 544; i++) chroma[i] = (uint8_t)rand();
-		const struct nv12 pic = {luma, chroma, pitch, w, h};
+		const struct nv12 pic = {.luma = luma, .chroma = chroma, .pitch = pitch, .width = w, .height = h};
 		tiled_from_nv12(tiled, w, h, &pic, NULL, 0, 0, 0, 0, 0);
 		int bad = 0;
 		for (uint32_t y = 0; y < h; y++)
@@ -124,7 +124,7 @@ int main(void)
 		/* Scaled: a 1280x720 picture fills the 1080p buffer; black and white stay black and white. */
 		memset(luma, 16, (size_t)pitch * 1088);
 		memset(chroma, 128, (size_t)pitch * 544);
-		const struct nv12 small = {luma, chroma, 1280, 1280, 720};
+		const struct nv12 small = {.luma = luma, .chroma = chroma, .pitch = 1280, .width = 1280, .height = 720};
 		tiled_from_nv12(tiled, w, h, &small, NULL, 0, 0, 0, 0, 0);
 		const uint8_t black[4] = {0, 0, 0, 255};
 		CHECK(!memcmp(tiled + tiled_offset(1919, 1079, w), black, 4) && !memcmp(tiled + tiled_offset(0, 0, w), black, 4), "scaled black");
@@ -145,7 +145,7 @@ int main(void)
 			srand(11 + s);
 			for (size_t i = 0; i < (size_t)pitch * ph; i++) luma[i] = (uint8_t)rand();
 			for (size_t i = 0; i < (size_t)pitch * (ph / 2); i++) chroma[i] = (uint8_t)rand();
-			const struct nv12 pic = {luma, chroma, pitch, pw, ph};
+			const struct nv12 pic = {.luma = luma, .chroma = chroma, .pitch = pitch, .width = pw, .height = ph};
 			tiled_from_nv12(tiled, w, h, &pic, NULL, 0, 0, 0, 0, 0);
 			int bad = 0;
 			for (uint32_t y = 0; y < h; y++)
@@ -197,7 +197,7 @@ int main(void)
 			srand(31 + s);
 			for (size_t i = 0; i < (size_t)pitch * ph; i++) luma[i] = (uint8_t)rand();
 			for (size_t i = 0; i < (size_t)pitch * (ph / 2); i++) chroma[i] = (uint8_t)rand();
-			const struct nv12 pic = {luma, chroma, pitch, pw, ph};
+			const struct nv12 pic = {.luma = luma, .chroma = chroma, .pitch = pitch, .width = pw, .height = ph};
 			for (int mode = 1; mode <= 2; mode++) {
 				convert_set_fit(mode);
 				tiled_from_nv12(tiled, w, h, &pic, NULL, 0, 0, 0, 0, 0);

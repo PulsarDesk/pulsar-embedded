@@ -51,6 +51,28 @@ int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *par
         return (int32_t)0x809b0002;
     return open_failures_left-- > 0 ? (int32_t)0x809b0081 : 5;
 }
+/* Set once after a successful open (pad.c): two-motor rumble, motion on, deadband off. */
+int32_t scePadSetVibrationMode(int32_t handle, int32_t mode)
+{
+	(void)handle;
+	(void)mode;
+	return 0;
+}
+
+int32_t scePadSetMotionSensorState(int32_t handle, int32_t enable)
+{
+	(void)handle;
+	(void)enable;
+	return 0;
+}
+
+int32_t scePadSetAngularVelocityDeadbandState(int32_t handle, int32_t enable)
+{
+	(void)handle;
+	(void)enable;
+	return 0;
+}
+
 int32_t scePadClose(int32_t handle)
 {
     close_calls += handle == 5;

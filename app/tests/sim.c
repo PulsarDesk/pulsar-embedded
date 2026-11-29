@@ -101,7 +101,10 @@ int32_t sceKernelAllocateDirectMemory(int64_t search_start, int64_t search_end, 
                                       int memory_type, int64_t *out_start)
 {
     EXPECT(search_start == 0 && search_end == 0x40000000 && alignment == 0x200000);
-    EXPECT(length == 2u * 0x1000000u && memory_type == SCE_DMEM_TYPE_WC_GARLIC);
+    /* 2 to 4 scan-out buffers of 32 MiB (3840x2160) or 16 MiB, the most first (display.c). */
+    EXPECT(memory_type == SCE_DMEM_TYPE_WC_GARLIC);
+    EXPECT(length == 4u * 0x2000000u || length == 3u * 0x2000000u || length == 2u * 0x2000000u ||
+           length == 4u * 0x1000000u || length == 3u * 0x1000000u || length == 2u * 0x1000000u);
     *out_start = 0x8000000;
     return 0;
 }
@@ -157,7 +160,8 @@ static struct {
     int request;    /* 1 or 15 */
     int event_added;
     int opens, closes, configured_120;
-    uint8_t *buffer[2];
+    uint8_t *buffer[4];
+    int count;
     int front;      /* buffer on screen, -1 before the first flip */
     int64_t last_arg;
 } video = {.front = -1, .request = 1};
@@ -206,13 +210,17 @@ int sceVideoOutRegisterBuffers2(int32_t handle, int32_t set_index, int32_t buffe
                                 int32_t category, void *option)
 {
     EXPECT(handle == 3 && video.open && !video.registered);
-    EXPECT(set_index == 0 && buffer_index_start == 0 && buffer_count == 2 && category == 0 && option == NULL);
+    EXPECT(set_index == 0 && buffer_index_start == 0 && buffer_count >= 2 && buffer_count <= 4 && category == 0 &&
+           option == NULL);
     EXPECT(attribute->opaque[1] == (((uint64_t)1080 << 32) | 1920));
-    EXPECT(buffers[0].data == mapped_pool && buffers[1].data == mapped_pool + 0x1000000);
-    EXPECT(buffers[0].metadata == NULL && buffers[1].reserved1 == NULL);
+    const size_t step = mapped_bytes / (size_t)buffer_count;
+    for (int i = 0; i < buffer_count; ++i) {
+        EXPECT(buffers[i].data == mapped_pool + (size_t)i * step);
+        EXPECT(buffers[i].metadata == NULL && buffers[i].reserved1 == NULL);
+        video.buffer[i] = buffers[i].data;
+    }
     EXPECT(((uintptr_t)buffers[0].data & 0x1fffff) == 0);
-    video.buffer[0] = buffers[0].data;
-    video.buffer[1] = buffers[1].data;
+    video.count = buffer_count;
     video.registered = 1;
     return 0;
 }
@@ -225,7 +233,7 @@ int sceVideoOutUnregisterBuffers(int32_t handle, int32_t set_index)
 int sceVideoOutSubmitFlip(int32_t handle, int32_t buffer_index, uint32_t flip_mode, int64_t flip_arg)
 {
     EXPECT(handle == 3 && video.open && video.registered);
-    EXPECT(buffer_index == 0 || buffer_index == 1);
+    EXPECT(buffer_index >= 0 && buffer_index < video.count);
     EXPECT(buffer_index != video.front); /* never flip to the buffer that is on screen */
     EXPECT(flip_mode == SCE_VIDEO_OUT_FLIP_VSYNC);
     EXPECT(flip_arg > video.last_arg);   /* rising tag */
@@ -324,6 +332,90 @@ int32_t scePadOpen(int32_t user_id, int32_t type, int32_t index, const void *par
     EXPECT(user_id == 0x10000001 && type == 0 && index == 0 && params == NULL);
     return pad_open_failures-- > 0 ? (int32_t)0x809b0081 : 7;
 }
+int32_t scePadSetVibrationMode(int32_t handle, int32_t mode)
+{
+    (void)handle;
+    (void)mode;
+    return 0;
+}
+
+int32_t scePadSetMotionSensorState(int32_t handle, int32_t enable)
+{
+    (void)handle;
+    (void)enable;
+    return 0;
+}
+
+int32_t scePadSetAngularVelocityDeadbandState(int32_t handle, int32_t enable)
+{
+    (void)handle;
+    (void)enable;
+    return 0;
+}
+
+int32_t sceSysmoduleLoadModule(uint32_t id)
+{
+    (void)id;
+    return 0;
+}
+
+int32_t sceKeyboardInit(void)
+{
+    return 0;
+}
+
+int32_t sceMouseInit(void)
+{
+    return 0;
+}
+
+/* No USB keyboard or mouse in the simulator: every open fails, nothing is read. */
+int32_t sceKeyboardOpen(int32_t user_id, int32_t type, int32_t index, const void *param)
+{
+    (void)user_id;
+    (void)type;
+    (void)index;
+    (void)param;
+    return -1;
+}
+
+int32_t sceKeyboardRead(int32_t handle, void *records, int32_t capacity)
+{
+    (void)handle;
+    (void)records;
+    (void)capacity;
+    return 0;
+}
+
+int32_t sceKeyboardClose(int32_t handle)
+{
+    (void)handle;
+    return 0;
+}
+
+int32_t sceMouseOpen(int32_t user_id, int32_t type, int32_t index, const void *param)
+{
+    (void)user_id;
+    (void)type;
+    (void)index;
+    (void)param;
+    return -1;
+}
+
+int32_t sceMouseRead(int32_t handle, void *records, int32_t capacity)
+{
+    (void)handle;
+    (void)records;
+    (void)capacity;
+    return 0;
+}
+
+int32_t sceMouseClose(int32_t handle)
+{
+    (void)handle;
+    return 0;
+}
+
 int32_t scePadClose(int32_t handle)
 {
     EXPECT(handle == 7);
@@ -499,14 +591,15 @@ int sceSystemServiceLoadExec(const char *path, const char **arguments)
 {
     ++load_exec_calls;
     EXPECT(strcmp(path, "exit") == 0 && arguments == NULL);
-    EXPECT(!video.open && video.opens == 3 && video.closes == 3); /* start, 120 Hz, back to default */
-    EXPECT(video.configured_120 == 1);
+    /* Opened at 120 Hz from the start (display_open), then Triangle: back to the default, then 120 Hz again. */
+    EXPECT(!video.open && video.opens == 3 && video.closes == 3);
+    EXPECT(video.configured_120 == 2);
     EXPECT(memory_released == 1);
     EXPECT(mismatched_frames == 0);
     EXPECT(splash_calls == 1 && splash_hidden_at_flip == 1); /* once, right after the first flip */
     EXPECT(flips > 300);
     EXPECT(full_copies == 15); /* the L1 frames */
-    EXPECT(pad_reads >= EXIT_HOLD_FROM + 55 && pad_reads <= EXIT_HOLD_FROM + 70); /* one second at 60 Hz */
+    EXPECT(pad_reads >= EXIT_HOLD_FROM + 110 && pad_reads <= EXIT_HOLD_FROM + 135); /* one second at 120 Hz */
     printf("sim: %llu flips, %d pad reads, %ld frames with stale pixels, %d failed expectations\n",
            (unsigned long long)flips, pad_reads, mismatched_frames, failures);
     fflush(stdout);
