@@ -447,16 +447,13 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 		display_idx: p.display,
 		window_hwnd: None,
 		adapt: p.adapt,
-		audio_layout: ChannelLayout::Stereo,
+		audio_layout: p.audio_layout,
 		loss_recovery: ctl.recovery(),
 		fec: p.fec,
 		fec_rs: p.fec,
 		rfi,
-		// Raw only to a host that advertises it; the desktop client's fallback is High.
-		audio_quality: match p.audio_quality {
-			AudioQuality::Raw if !has(&caps.features, media::FEAT_AUDIO_RAW) => AudioQuality::High,
-			q => q,
-		},
+		// Raw only to a host that advertises it, and only in stereo; the desktop client's fallback is High.
+		audio_quality: audio_quality_for(p.audio_quality, p.audio_layout, has(&caps.features, media::FEAT_AUDIO_RAW)),
 		audio_fec: p.audio && p.fec,
 	};
 	service::request_stream(&mut sess, &req).await.map_err(ClientError::Connect)?;
@@ -567,6 +564,15 @@ async fn forward_input(sender: SessionSender, mut rx: mpsc::UnboundedReceiver<In
 	}
 }
 
+/// The audio quality to ask for: uncompressed (`Raw`) is stereo only and needs a host that advertises it; otherwise
+/// the best Opus (`High`) is asked for instead.
+fn audio_quality_for(asked: AudioQuality, layout: ChannelLayout, host_raw: bool) -> AudioQuality {
+	match asked {
+		AudioQuality::Raw if !host_raw || layout != ChannelLayout::Stereo => AudioQuality::High,
+		q => q,
+	}
+}
+
 impl Running {
 	fn publish(&mut self) {
 		self.stats.uptime_ms = self.started.elapsed().as_millis() as u64;
@@ -584,10 +590,9 @@ impl Running {
 		self.req.game_mode = r.game_mode;
 		self.req.mute_host = r.game_mode;
 		self.req.quality = if r.game_mode { QualityPref::Latency } else { QualityPref::Quality };
-		self.req.audio_quality = match r.audio_quality {
-			AudioQuality::Raw if !self.host_raw => AudioQuality::High,
-			q => q,
-		};
+		self.params.audio_layout = r.audio_layout;
+		self.req.audio_layout = r.audio_layout;
+		self.req.audio_quality = audio_quality_for(r.audio_quality, r.audio_layout, self.host_raw);
 		self.params.adaptive = r.adaptive;
 		self.ctl.set_adaptive(r.adaptive && self.params.bitrate_kbps == 0);
 		self.req.adapt = r.adapt;
@@ -1049,6 +1054,17 @@ mod tests {
 		assert_eq!(pick_codec(&host, Some(Codec::H265), &[Codec::H264]), None, "the client cannot decode it");
 		assert_eq!(pick_codec(&v(&["av1"]), None, &[Codec::H264]), None);
 		assert_eq!(pick_codec(&v(&["hevc", "bogus"]), None, &[]), Some(Codec::H265));
+	}
+
+	#[test]
+	fn uncompressed_audio_is_stereo_from_a_host_that_has_it() {
+		use AudioQuality::*;
+		assert_eq!(audio_quality_for(Raw, ChannelLayout::Stereo, true), Raw);
+		assert_eq!(audio_quality_for(Raw, ChannelLayout::Stereo, false), High);
+		assert_eq!(audio_quality_for(Raw, ChannelLayout::Surround51, true), High, "surround is Opus only");
+		assert_eq!(audio_quality_for(Raw, ChannelLayout::Surround71, true), High);
+		assert_eq!(audio_quality_for(Standard, ChannelLayout::Surround71, true), Standard);
+		assert_eq!(audio_quality_for(High, ChannelLayout::Stereo, false), High);
 	}
 
 	#[tokio::test]

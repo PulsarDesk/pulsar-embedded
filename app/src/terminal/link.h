@@ -43,6 +43,8 @@ enum {
 	MSG_FSR = 0x93,
 	MSG_SCREEN = 0x94,
 	MSG_HDR_GAIN = 0x95,
+	/* u8 channels (2 or 8), 3 bytes 0, then s16 frames: the stream's sound (8 = L, R, C, LFE, Ls, Rs, Lb, Rb). */
+	MSG_AUDIO_MULTI = 0x96,
 };
 
 /* Maps the receive buffers (once, before the first connect): the title's heap cannot give megabytes. 0, or the

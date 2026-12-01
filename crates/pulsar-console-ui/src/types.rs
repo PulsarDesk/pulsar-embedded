@@ -312,7 +312,7 @@ pub enum SettingChange {
 	NetMode(NetMode),
 	Quality(QualityPref),
 	Fit(FitMode),
-	FramePacing(bool),
+	FramePacing(PacingMode),
 	Upscale(bool),
 	Sharpness(u8),
 	HdrBrightness(u8),
@@ -345,6 +345,8 @@ pub enum SettingChange {
 	/// Measure the link before the stream starts.
 	Probe(bool),
 	AudioQuality(AudioPref),
+	/// Ask hosts for 5.1 / 7.1 sound.
+	Surround(SurroundPref),
 	/// Ask the router to open a port (UPnP / NAT-PMP) for direct connections.
 	PortMapping(bool),
 	/// The host's UDP port (0 = any).
@@ -417,6 +419,7 @@ pub enum FpsPref {
 	Auto,
 	F30,
 	F60,
+	F90,
 	F120,
 }
 
@@ -441,8 +444,9 @@ pub struct Settings {
 	pub update_auto: bool,
 	pub quality: QualityPref,
 	pub fit: FitMode,
-	/// Pictures shown one per refresh, in order (a frame more delay, less judder).
-	pub frame_pacing: bool,
+	/// Pictures shown one per refresh, in order (a frame more delay, less judder); with VRR the TV follows the
+	/// stream's own rate.
+	pub frame_pacing: PacingMode,
 	/// FSR 1 upscaling (GPU) for a stream smaller than its place on the screen.
 	pub upscale: bool,
 	/// FSR sharpening: 0 strong, 1 medium, 2 light.
@@ -468,6 +472,8 @@ pub struct Settings {
 	pub ladder: bool,
 	pub probe: bool,
 	pub audio_quality: AudioPref,
+	/// 5.1 / 7.1 sound from hosts that can send it.
+	pub surround: SurroundPref,
 	pub net_mode: NetMode,
 	pub port_mapping: bool,
 	/// 0 = any free port.
@@ -509,7 +515,7 @@ impl Default for Settings {
 			update_auto: false,
 			quality: QualityPref::Auto,
 			fit: FitMode::Fit,
-			frame_pacing: false,
+			frame_pacing: PacingMode::Off,
 			upscale: true,
 			sharpness: 1,
 			hdr_brightness: 0,
@@ -529,6 +535,7 @@ impl Default for Settings {
 			ladder: false,
 			probe: true,
 			audio_quality: AudioPref::Auto,
+			surround: SurroundPref::Off,
 			net_mode: NetMode::Auto,
 			port_mapping: true,
 			local_port: 0,
@@ -832,6 +839,71 @@ impl AudioPref {
 
 	pub fn from_key(key: &str) -> AudioPref {
 		AudioPref::ALL.into_iter().find(|a| a.key() == key).unwrap_or_default()
+	}
+}
+
+/// How many sound channels are asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurroundPref {
+	/// Stereo.
+	#[default]
+	Off,
+	/// 5.1 (6 channels).
+	S51,
+	/// 7.1 (8 channels).
+	S71,
+}
+
+impl SurroundPref {
+	pub const ALL: [SurroundPref; 3] = [SurroundPref::Off, SurroundPref::S51, SurroundPref::S71];
+
+	pub fn key(self) -> &'static str {
+		match self {
+			SurroundPref::Off => "off",
+			SurroundPref::S51 => "5.1",
+			SurroundPref::S71 => "7.1",
+		}
+	}
+
+	pub fn from_key(key: &str) -> SurroundPref {
+		SurroundPref::ALL.into_iter().find(|a| a.key() == key).unwrap_or_default()
+	}
+}
+
+/// How decoded pictures reach the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PacingMode {
+	/// The newest picture at each refresh (older ones are skipped).
+	#[default]
+	Off,
+	/// One picture per refresh, in the order they came (a frame more delay, less judder).
+	Paced,
+	/// Paced, and the TV's refresh follows the pictures (variable refresh rate, needs a VRR TV).
+	PacedVrr,
+}
+
+impl PacingMode {
+	pub const ALL: [PacingMode; 3] = [PacingMode::Off, PacingMode::Paced, PacingMode::PacedVrr];
+
+	pub fn key(self) -> &'static str {
+		match self {
+			PacingMode::Off => "off",
+			PacingMode::Paced => "paced",
+			PacingMode::PacedVrr => "paced-vrr",
+		}
+	}
+
+	pub fn from_key(key: &str) -> PacingMode {
+		PacingMode::ALL.into_iter().find(|a| a.key() == key).unwrap_or_default()
+	}
+
+	/// The terminal protocol's PACING byte (0 off, 1 paced, 2 paced with VRR).
+	pub fn wire(self) -> u8 {
+		match self {
+			PacingMode::Off => 0,
+			PacingMode::Paced => 1,
+			PacingMode::PacedVrr => 2,
+		}
 	}
 }
 

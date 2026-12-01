@@ -5,7 +5,8 @@
 //! [`media`] on `ps5-avcap`, [`input`] on `ps5-input`, and the payload's life around them.
 //!
 //! Files under `/data/pulsar-ps5/`: `config.json` + `identity.key` + `host-engine.json` (the engine's),
-//! `access.json` (optional, read at start: `{"unattended": true}` or `{"password": "…"}`), `host.log`.
+//! `access.json` (optional, read at start: `{"unattended": true}` or `{"password": "…"}`), `host.log`,
+//! `wake.json` (the Remote Play registration that lets trusted clients wake the console: [`wake`]).
 //! A second copy of the payload asks the running one to quit and takes over (loopback port 47800).
 
 /// One line into the payload's log.
@@ -20,6 +21,7 @@ pub mod avatar;
 pub mod demo;
 pub mod ds5;
 pub mod games;
+pub mod haptics;
 pub mod hevc_fix;
 pub mod hevc_refs;
 pub mod logging;
@@ -29,6 +31,7 @@ pub mod remote_ui;
 pub mod sps;
 pub mod terminal;
 pub mod update;
+pub mod wake;
 
 #[cfg(target_os = "freebsd")]
 mod input;

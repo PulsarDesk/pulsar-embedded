@@ -302,6 +302,17 @@ int sceVideoOutConfigureOutput(int32_t handle, uint32_t request, const void *p3,
     video.configured_120 += request == 15;
     return 0;
 }
+/* Modules looked up at run time (display.c's VRR calls): none in the model, so VRR stays off. */
+int32_t sceKernelLoadStartModule(const char *path, size_t args, const void *argp, uint32_t flags, const void *opt, int *result)
+{
+    (void)path, (void)args, (void)argp, (void)flags, (void)opt, (void)result;
+    return -1;
+}
+int32_t sceKernelDlsym(int32_t module, const char *name, void **address)
+{
+    (void)module, (void)name, (void)address;
+    return -1;
+}
 
 /* ---- user service and pad: a scripted player ------------------------------------------------ */
 

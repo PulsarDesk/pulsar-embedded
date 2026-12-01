@@ -155,10 +155,18 @@ Buttons (`ScePadButton` bits; PS `pad.h`, U `vpad.h`):
 | 0x00000040 | D-pad down | 0x00004000 | Cross |
 | 0x00000080 | D-pad left | 0x00008000 | Square |
 | 0x00010000 | PS | 0x00100000 | Touchpad click |
+| | | 0x00200000 | Mute (mic) |
 
 - The digital L2/R2 bits are separate from the analog bytes. PS sets them when the analog value is ≥ 8. D: we do the
   same in `encode_state` (a state with a pulled trigger and no digital bit is something no real pad sends).
-- No bit is known for the DualSense mute button.
+- Mute = 0x00200000: each press toggles the user's mic mute and shows the console's mic icon (muted, then unmuted
+  on the next press). Found by pressing 0x20000, 0x40000, 0x80000, 0x200000, 0x400000 and 0x800000 in turn with
+  screenshots between; only 0x200000 did anything. M(13.60).
+- No battery field (M 13.60, 2026-12-01): the console shows every virtual pad full and charging. Writing 0x05 ("half,
+  not charging" in a DualSense report) and 0xFF into every byte of the state block whose meaning is unknown (0x00–0x0B,
+  0x16, 0x18–0x1F, 0x21–0x2B, 0x30–0x77, 0xA0–0xA7), one by one and in groups, never changed the control center's
+  battery icon. The info block (3.3) has no battery either, and `0xC0184852` does not see a real Bluetooth / USB
+  DualSense at all (only pads added through `/dev/hid`), so a real pad's block could not be compared.
 - Bit 31 is read-only: `scePadReadState` reports it while the Create menu is open, and reports no fingers then;
   angular velocity still gets through. M(13.00).
 - Touch: a finger is **down while it is listed**. There is no pressed flag and no pressure. Lifting = the count drops;
@@ -291,6 +299,20 @@ leave the classic motors at 0 (Astro's Playroom and Uncharted do; GTA III DE and
 - The channel is the console's, not one pad's: with two pads only the first player's actions are in it.
 - PS wraps these calls in a fault guard (a signal handler that jumps out) because the call shape was guessed per
   firmware, and blocks the channel with a marker file after a fault.
+
+M(13.60, 2026-12-01, Pulsar): with this shape (cfg `{0x18, kind 0, purpose 2, encoder 2, RA id of the capture
+session}`, flag 0) the channel opens on the stream's capture session and gives 2048-byte packets at once, with a
+virtual pad and no crash. Played as `Ds5Media::Slot` on a client's DualSense they work, but only while the pad's
+state leaves "rumble, not haptics" (byte 0 bit 1) clear: with it set a DualSense ignores its haptics stream
+(`PadOutput::to_ds5_set_state` sets it only while the classic motors run).
+
+Controller speaker, M(13.60, 2026-12-01): `sceAvcap2OpenPadSpk(h**, cfg 0x18, u8)` (export table only) answered
+`0x81950001` for every kind 0..3 × purpose 0..7 × encoder 0..4 with the capture session's RA id, on a running
+stream, and again (64 calls) with each config word in turn set to 0..4, the user id, the virtual pad's handle or the
+RA id, with the third argument 0 and 1; a real DualSense was connected throughout. No call crashed. The capture
+service also answers that code when the client's ownership bitmask lacks the channel, so the speaker is probably
+reserved to a privileged client (Remote Play) or another ResourceArbitrator profile; settling it needs the
+`SceAvCapture` validator (`0x10AA0` family) read. Not used.
 
 This belongs to `ps5-avcap`. Pulsar has a real haptics transport (`Ds5Media::Slot`), so the samples could go to a
 client's DualSense as haptics instead of being folded into rumble as PS does.
@@ -603,7 +625,7 @@ The 63 bytes after USB report id 0x01 (offsets as in Linux `hid-playstation`; pu
 | 7 low nibble | hat: 0 N, 1 NE, … 7 NW, 8 neutral | D-pad bits |
 | 7 | 0x10 Square, 0x20 Cross, 0x40 Circle, 0x80 Triangle | same |
 | 8 | 0x01 L1, 0x02 R1, 0x04 L2, 0x08 R2, 0x10 Create, 0x20 Options, 0x40 L3, 0x80 R3 | same |
-| 9 | 0x01 PS, 0x02 touchpad click, 0x04 mute | PS, touchpad; mute dropped (no known bit) |
+| 9 | 0x01 PS, 0x02 touchpad click, 0x04 mute | PS, touchpad, mute (0x00200000) |
 | 15–20 | gyro x, y, z, `i16` | rad/s = raw / 16 × π / 180 |
 | 21–26 | accel x, y, z, `i16` | g = raw / 8192 |
 | 32–35, 36–39 | touch points: byte 0 bit 7 = **not** touching, bits 0–6 id; x = b1 \| (b2 & 0x0F) << 8; y = b2 >> 4 \| b3 << 4 | `touches[i]`, x / 1919, y / 1079 |

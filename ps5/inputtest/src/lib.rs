@@ -1,7 +1,9 @@
 //! Console test of `ps5-input`: a virtual DualSense presses buttons while the capture takes a picture before
 //! and after each, so the effect can be seen without anyone at the console.
 //! Script: `/data/pulsar-ps5/inputtest.script`, one step per line — `press <button> [ms]`, `wait <ms>`,
-//! `shot <name>`, `stick <lx> <ly> <ms>` (−1..1), `keys <hid usage> [ms]` (virtual keyboard). Default: Cross.
+//! `shot <name>`, `stick <lx> <ly> <ms>` (−1..1), `keys <hid usage> [ms]` (virtual keyboard), `raw <hex bits> [ms]`
+//! (unmapped button bits), `poke <hex offset> <hex value>` / `unpoke` (state bytes kept in every later state, to look
+//! for unmapped fields), `info` (the kernel's info block of the pad, hex), `output`. Default: Cross.
 //! Log: `/data/pulsar-ps5/inputtest.log`; pictures: `/data/pulsar-ps5/shot-<name>.h264` (one keyframe each).
 #![cfg(target_os = "freebsd")]
 
@@ -73,7 +75,8 @@ fn run(out: &mut String) -> Result<(), String> {
 	if let Ok(Some(u)) = user::foreground() {
 		let _ = writeln!(out, "name {:?}", user::name(u));
 	}
-	let _ = writeln!(out, "leftovers: {:?}", ps5_input::cleanup_leftovers().map(|c| format!("{c:?}")));
+	// No leftover cleanup here: it would also remove the devices of a host payload that is running (a live session's
+	// pad, keyboard and mouse). The host cleans its own leftovers when it starts.
 	save(out);
 	let script = std::fs::read_to_string(format!("{DIR}/inputtest.script")).unwrap_or_else(|_| "shot before\npress cross 120\nwait 2500\nshot after\n".into());
 	let t = Instant::now();
@@ -82,6 +85,8 @@ fn run(out: &mut String) -> Result<(), String> {
 	save(out);
 	std::thread::sleep(Duration::from_millis(1500));
 	let mut keyboard: Option<VirtualKeyboard> = None;
+	// `poke`d bytes: written into every state from then on (`unpoke` clears them).
+	let mut patch: Vec<(usize, u8)> = Vec::new();
 	for line in script.lines() {
 		let w: Vec<&str> = line.split_whitespace().collect();
 		let num = |i: usize, d: f64| w.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
@@ -103,11 +108,65 @@ fn run(out: &mut String) -> Result<(), String> {
 					state.r2 = 255;
 				}
 				let t = Instant::now();
-				let r = pad.set_state(&state);
+				let r = pad.set_state_probe(&state, 0, &patch);
 				let took = t.elapsed();
 				std::thread::sleep(Duration::from_millis(hold));
-				let r2 = pad.neutral();
+				let r2 = pad.set_state_probe(&PadState::default(), 0, &patch);
 				let _ = writeln!(out, "press {} {hold} ms: {r:?} ({:.0} us), release {r2:?}", w[1], took.as_secs_f64() * 1e6);
+			}
+			Some("raw") => {
+				// `raw <hex bits> [ms]`: button bits past the known table (probing unmapped buttons).
+				let bits = w.get(1).and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+				let hold = num(2, 150.0) as u64;
+				let r = pad.set_state_probe(&PadState::default(), bits, &patch);
+				std::thread::sleep(Duration::from_millis(hold));
+				let _ = writeln!(out, "raw {bits:#x} {hold} ms: {r:?}, release {:?}", pad.set_state_probe(&PadState::default(), 0, &patch));
+			}
+			Some("poke") => {
+				let hex = |i: usize| w.get(i).and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+				if let (Some(off), Some(v)) = (hex(1), hex(2)) {
+					patch.retain(|(o, _)| *o != off as usize);
+					patch.push((off as usize, v as u8));
+					let r = pad.set_state_probe(&PadState::default(), 0, &patch);
+					let _ = writeln!(out, "poke {off:#x} = {v:#04x}: {r:?}");
+				}
+			}
+			Some("unpoke") => {
+				patch.clear();
+				let _ = writeln!(out, "unpoke: {:?}", pad.neutral());
+			}
+			Some("scan") => {
+				// `scan`: every pad handle `0x<n>030d` / `0x<n>030c` with n < 0x80 whose info block the kernel
+				// gives: our own and any real controller (handles are system-wide).
+				for n in 0u32..0x80 {
+					for low in [0x030d_u32, 0x030c, 0x030e, 0x030f] {
+						let h = (n << 16) | low;
+						// SAFETY: a throwaway test payload; a handle that names nothing is refused.
+						if let Ok(b) = unsafe { pad.read_info_of(h) } {
+							let _ = writeln!(out, "handle {h:#x}{}:", if h == pad.handle() { " (ours)" } else { "" });
+							for (i, chunk) in b.chunks(16).enumerate() {
+								let hex: Vec<String> = chunk.iter().map(|x| format!("{x:02x}")).collect();
+								let _ = writeln!(out, "  {:#04x}: {}", i * 16, hex.join(" "));
+							}
+						}
+					}
+				}
+				let _ = writeln!(out, "scan done");
+			}
+			Some("info") => {
+				// SAFETY: a throwaway test payload, the diagnostic this call is for (see `read_info`).
+				match unsafe { pad.read_info() } {
+					Ok(b) => {
+						let _ = writeln!(out, "info:");
+						for (i, chunk) in b.chunks(16).enumerate() {
+							let hex: Vec<String> = chunk.iter().map(|x| format!("{x:02x}")).collect();
+							let _ = writeln!(out, "  {:#04x}: {}", i * 16, hex.join(" "));
+						}
+					}
+					Err(e) => {
+						let _ = writeln!(out, "info: {e}");
+					}
+				}
 			}
 			Some("stick") => {
 				let (lx, ly, hold) = (num(1, 0.0), num(2, 0.0), num(3, 300.0) as u64);
@@ -138,7 +197,7 @@ fn run(out: &mut String) -> Result<(), String> {
 				}
 			}
 			Some("output") => {
-				let _ = writeln!(out, "output: {:?}", pad.read_output_now().map(|o| (o.motor_large, o.motor_small, o.lightbar)));
+				let _ = writeln!(out, "output: {:?}", pad.read_output_now());
 			}
 			_ => {}
 		}

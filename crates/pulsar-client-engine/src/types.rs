@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pulsar_core::audio::AudioQuality;
+use pulsar_core::audio::{AudioQuality, ChannelLayout};
 use pulsar_core::proto::{DeviceId, DEFAULT_NODE_PORT};
 use pulsar_core::service::{DataMsg, StreamCaps};
 use pulsar_core::NetworkMode;
@@ -75,6 +75,8 @@ pub struct Restream {
 	/// Low delay (game) or a sharper picture (desktop work).
 	pub game_mode: bool,
 	pub audio_quality: AudioQuality,
+	/// The sound's channels (see [`ConnectParams::audio_layout`]).
+	pub audio_layout: ChannelLayout,
 	pub adaptive: bool,
 	/// Screen adaptation: the host's monitor (or window) to this size for the session; `None` = off (a monitor
 	/// it switched goes back).
@@ -206,6 +208,10 @@ pub struct ConnectParams {
 	/// `High` instead (`SessionInfo::audio_quality` says what was asked) and the packets are
 	/// Opus — check `AudioFrame::payload_type`.
 	pub audio_quality: AudioQuality,
+	/// The sound's channels. Surround (5.1 / 7.1) is Opus only: with it, `Raw` is asked as `High`. A host
+	/// whose output has fewer channels sends stereo anyway, and the request does not say which one came: a client
+	/// asking for surround must cope with either (Opus mapping family 1 multistream, or a plain stereo packet).
+	pub audio_layout: ChannelLayout,
 	/// Game session (latency first) rather than remote desktop.
 	pub game_mode: bool,
 	/// Use reference-frame invalidation when the host offers it: after a loss the decoder is
@@ -263,6 +269,7 @@ impl ConnectParams {
 			start_kbps: 0,
 			audio: true,
 			audio_quality: AudioQuality::Standard,
+			audio_layout: ChannelLayout::Stereo,
 			game_mode: true,
 			rfi: true,
 			fec: true,

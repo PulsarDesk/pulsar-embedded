@@ -38,13 +38,13 @@ mod stream;
 
 pub use backend::{
 	AudioInfo, AudioReader, AudioSource, Backends, Codec, CodecCaps, EncoderControl, Feedback, FrameInfo, FrameReader,
-	InputEvent, InputSink, NoInput, RecoveryTag, SourceCaps, VideoParams, VideoSource, VideoStream,
+	InputEvent, InputSink, NoInput, RecoveryTag, SourceCaps, VideoParams, VideoSource, VideoStream, MAX_PLAYERS,
 };
 pub use config::{
 	Approval, ApprovalRequest, Approver, AuthVia, BusyPolicy, EventSink, HostConfig, HostEvent, HostOptions, PeerInfo, StreamInfo,
 };
 pub use files::FsRoots;
-pub use host::{resolve_relay, run, GameLibrary, Host, HostError, HostExtras};
+pub use host::{resolve_relay, run, GameLibrary, Host, HostError, HostExtras, WakeInfoFn};
 pub use stream::{DropFilter, StreamCounters};
 
 /// Re-exported so a backend needs no direct dependency for the types in its signatures.

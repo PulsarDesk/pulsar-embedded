@@ -34,9 +34,12 @@ pub mod buttons {
 	pub const PS: u32 = 0x0001_0000;
 	/// The touchpad's click.
 	pub const TOUCHPAD: u32 = 0x0010_0000;
+	/// The mute (microphone) button: each press toggles the user's mic mute, with the console's mic icon. Found on
+	/// 13.60 by pressing the free bits one by one (2026-12-01).
+	pub const MUTE: u32 = 0x0020_0000;
 
 	/// Every bit the console is known to take; anything else is dropped by the encoder.
-	pub const ALL: u32 = 0x0011_FFFF;
+	pub const ALL: u32 = 0x0031_FFFF;
 	/// The buttons that leave the game: PS (home, control center, power) and Create (capture, broadcast). A host
 	/// usually keeps them from guests: `state.buttons &= !buttons::MENU`.
 	pub const MENU: u32 = PS | CREATE;
@@ -325,6 +328,22 @@ impl VirtualPad {
 		self.device.insert_pad(&self.block)
 	}
 
+	/// Like [`set_state`](Self::set_state), but `raw_buttons` are ORed into the button word as is, past the
+	/// [`buttons::ALL`] filter, and each `(offset, value)` of `bytes` overwrites that byte of the block: for console
+	/// tests that look for the bits and fields nobody has mapped yet.
+	pub fn set_state_probe(&mut self, state: &PadState, raw_buttons: u32, bytes: &[(usize, u8)]) -> Result<()> {
+		encode_state(state, &mut self.block);
+		let at = offset::BUTTONS;
+		let word = u32::from_le_bytes(self.block[at..at + 4].try_into().unwrap()) | raw_buttons;
+		self.block[at..at + 4].copy_from_slice(&word.to_le_bytes());
+		for &(off, v) in bytes {
+			if let Some(b) = self.block.get_mut(off) {
+				*b = v;
+			}
+		}
+		self.device.insert_pad(&self.block)
+	}
+
 	/// Releases every button, centres the sticks, lifts the fingers and puts motion at rest.
 	pub fn neutral(&mut self) -> Result<()> {
 		self.set_state(&PadState::NEUTRAL)
@@ -356,6 +375,15 @@ impl VirtualPad {
 	/// unknown. Diagnostic use in a throwaway payload only.
 	pub unsafe fn read_info(&self) -> Result<[u8; STATE_LEN]> {
 		self.device.read_info()
+	}
+
+	/// The info block of another device by its handle (a real controller, to compare with this one).
+	///
+	/// # Safety
+	///
+	/// As [`read_info`](Self::read_info), with a handle that may name nothing (the kernel then refuses).
+	pub unsafe fn read_info_of(&self, handle: u32) -> Result<[u8; STATE_LEN]> {
+		self.device.read_info_of(handle)
 	}
 
 	/// Puts the pad at rest and removes it, reporting what the console said. Dropping does the same silently.
@@ -455,6 +483,7 @@ mod tests {
 			(buttons::SQUARE, 0x8000),
 			(buttons::PS, 0x1_0000),
 			(buttons::TOUCHPAD, 0x10_0000),
+			(buttons::MUTE, 0x20_0000),
 		];
 		let mut all = 0;
 		for (bit, value) in table {

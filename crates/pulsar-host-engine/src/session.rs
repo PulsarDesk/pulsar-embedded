@@ -2,7 +2,7 @@
 //! opens / reconfigures / closes the capture as the client's stream requests come in.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use pulsar_core::{Session, SessionSender, Transport};
 use pulsar_rtp::Codec;
 use tokio::sync::{mpsc, Notify, OwnedMutexGuard};
 
-use crate::backend::{VideoParams, VideoStream};
+use crate::backend::{Feedback, VideoParams, VideoStream};
 use crate::config::{BusyPolicy, HostEvent, PeerInfo, StreamInfo};
 use crate::host::{Claim, HostShared};
 use crate::stream::{
@@ -161,6 +161,9 @@ fn codec_label(c: Codec) -> &'static str {
 /// What the serve loop's handlers and the stream manager share.
 struct Ctx {
 	sid: u64,
+	/// How to wake this host from rest (MAC, credential), for a trusted session only ([`sends_wake_info`]). Sent
+	/// at each stream start: a client still busy with its connect handshake would drop it earlier.
+	wake: Option<(String, u64)>,
 	pubkey: Option<[u8; 32]>,
 	out: mpsc::Sender<DataMsg>,
 	sender: SessionSender,
@@ -174,7 +177,76 @@ struct Ctx {
 	owner: AtomicBool,
 	/// Let in to watch only: its input is dropped, and it is told so with each stream.
 	view_only: bool,
+	/// Watching the stream another session runs (`BusyPolicy::Share`): with an input sink that takes
+	/// several players it plays too.
+	watching: AtomicBool,
+	/// The player number this session got with its first input ([`NO_PLAYER`] before).
+	player: AtomicU8,
 	counters: Arc<StreamCounters>,
+}
+
+const NO_PLAYER: u8 = u8::MAX;
+
+/// This session's player number, given with its first input: the owner of the stream takes 0 when it is free (the
+/// console host seats player 0's devices in the user in front), any other session the lowest free one. `None` when
+/// every number is taken.
+fn player_for(host: &HostShared, ctx: &Ctx) -> Option<u8> {
+	let p = ctx.player.load(Ordering::SeqCst);
+	if p != NO_PLAYER {
+		return Some(p);
+	}
+	let mut players = host.players.lock().unwrap();
+	let i = if ctx.owner.load(Ordering::SeqCst) && players[0].is_none() { Some(0) } else { players.iter().position(Option::is_none) }?;
+	players[i] = Some(ctx.sid);
+	ctx.player.store(i as u8, Ordering::SeqCst);
+	tracing::info!(session = ctx.sid, player = i, "a client plays");
+	Some(i as u8)
+}
+
+/// Gives this session's player number back; the number it had.
+fn free_player(host: &HostShared, ctx: &Ctx) -> Option<u8> {
+	let p = ctx.player.swap(NO_PLAYER, Ordering::SeqCst);
+	if p == NO_PLAYER {
+		return None;
+	}
+	if let Some(slot) = host.players.lock().unwrap().get_mut(p as usize) {
+		if *slot == Some(ctx.sid) {
+			*slot = None;
+		}
+	}
+	Some(p)
+}
+
+/// Feedback (rumble, DualSense output, haptics) for this session's player, while it owns or (with a sink that takes
+/// several players) watches the stream.
+fn spawn_feedback(host: &Arc<HostShared>, ctx: &Arc<Ctx>) -> tokio::task::JoinHandle<()> {
+	let (h, c) = (host.clone(), ctx.clone());
+	tokio::spawn(async move {
+		let mut tick = tokio::time::interval(Duration::from_millis(h.options.feedback_poll_ms.max(1)));
+		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		loop {
+			let owner = c.owner.load(Ordering::SeqCst);
+			if !owner && !c.watching.load(Ordering::SeqCst) {
+				break;
+			}
+			tick.tick().await;
+			// The owner drains even before its first input (a sink's early notices); a watcher once it played.
+			let player = if owner { player_for(&h, &c) } else { Some(c.player.load(Ordering::SeqCst)).filter(|p| *p != NO_PLAYER) };
+			let Some(player) = player else { continue };
+			loop {
+				let fb = h.input.lock().unwrap().feedback_for(player);
+				match fb.map(Feedback::into_data) {
+					Some(Ok(msg)) => c.say(msg),
+					// Media (a DualSense's haptics): on the session like video and audio, dropped when it
+					// cannot go now (late haptics are worse than missing ones).
+					Some(Err(payload)) => {
+						let _ = c.sender.send(&payload).await;
+					}
+					None => break,
+				}
+			}
+		}
+	})
 }
 
 impl Ctx {
@@ -310,23 +382,10 @@ impl Streams {
 		if self.watching {
 			host.watchers.lock().unwrap().remove(&ctx.sid);
 			self.watching = false;
+			ctx.watching.store(false, Ordering::SeqCst);
 		}
 		// Feedback (rumble, DualSense output) flows to the owner.
-		let (h, c) = (host.clone(), ctx.clone());
-		self.tasks.push(tokio::spawn(async move {
-			let mut tick = tokio::time::interval(Duration::from_millis(h.options.feedback_poll_ms.max(1)));
-			tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-			while c.owner.load(Ordering::SeqCst) {
-				tick.tick().await;
-				loop {
-					let fb = h.input.lock().unwrap().feedback();
-					match fb {
-						Some(fb) => c.say(fb.into_data()),
-						None => break,
-					}
-				}
-			}
-		}));
+		self.tasks.push(spawn_feedback(host, ctx));
 		true
 	}
 
@@ -420,10 +479,18 @@ impl Streams {
 		live.video.request_keyframe();
 		ctx.say(DataMsg::Stats(stats_line(&live.label, live.kbps, None)));
 		self.introduce(host, ctx);
-		ctx.say(DataMsg::InputUnavailable { reason: "view_only".into() });
+		// A sink that takes several players: the watcher plays on devices of its own (player 2, 3, ...).
+		let plays = host.input.lock().unwrap().players();
+		if !plays {
+			ctx.say(DataMsg::InputUnavailable { reason: "view_only".into() });
+		}
 		ctx.say(DataMsg::DisplayRotation(0));
 		if !self.watching {
 			self.watching = true;
+			ctx.watching.store(true, Ordering::SeqCst);
+			if plays {
+				self.tasks.push(spawn_feedback(host, ctx));
+			}
 			tracing::info!(session = ctx.sid, "watching the stream another device runs");
 			(host.events)(HostEvent::StreamStarted { session: ctx.sid, stream: live.info.clone() });
 		}
@@ -533,6 +600,14 @@ impl Streams {
 		}
 		// The stream is upright.
 		ctx.say(DataMsg::DisplayRotation(0));
+		// HDR10: a source that gives no mastering metadata (the console's encoder does not) gets the HDR10 reference
+		// levels, so the client maps the picture as it would a desktop host's.
+		if actual.hdr {
+			ctx.say(DataMsg::HdrMeta { sdr_white_nits: 203, peak_nits: 1000 });
+		}
+		if let Some((mac, credential)) = &ctx.wake {
+			ctx.say(DataMsg::WakeInfo { mac: mac.clone(), credential: *credential, port: pulsar_core::wake::PS5_DDP_PORT });
+		}
 		if host.options.relative_mouse {
 			ctx.say(DataMsg::PointerLock(true));
 		}
@@ -624,14 +699,24 @@ impl Streams {
 			*host.live.lock().unwrap() = None;
 		}
 		let was_owner = ctx.owner.swap(false, Ordering::SeqCst);
+		ctx.watching.store(false, Ordering::SeqCst);
 		self.stop_video(host, ctx, "session ended").await;
 		self.stop_audio().await;
 		for t in self.tasks.drain(..) {
 			t.abort();
 		}
 		*ctx.nack_tx.lock().unwrap() = None;
+		// Its devices go (a sink with one player: the owner's, as before).
+		let player = free_player(host, ctx);
+		{
+			let mut input = host.input.lock().unwrap();
+			match player {
+				Some(p) if was_owner || input.players() => input.release_player(p),
+				None if was_owner => input.release_all(),
+				_ => {}
+			}
+		}
 		if was_owner {
-			host.input.lock().unwrap().release_all();
 			host.release(ctx.sid);
 		}
 		// Last: the next owner may open the encoder now.
@@ -739,6 +824,14 @@ async fn peer_label(session: &Session) -> (String, String, Option<IpAddr>) {
 	}
 }
 
+/// Whether a session gets the host's wake details ([`crate::HostExtras::wake_info`]): a device that proved itself
+/// (paired, the password, the one-time password) and may control the host. Not one let in by unattended access, an
+/// approval on the host's screen or a reconnect grace, and never a view-only one.
+fn sends_wake_info(via: crate::config::AuthVia, view_only: bool) -> bool {
+	use crate::config::AuthVia;
+	!view_only && matches!(via, AuthVia::Paired | AuthVia::Password | AuthVia::OneTime)
+}
+
 /// Serve one incoming session from the gate to its teardown.
 pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let sid = session.id();
@@ -780,6 +873,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		}
 	}
 	(host.events)(HostEvent::SessionStarted { peer: info, via });
+	let wake = if sends_wake_info(via, view_only) { host.wake_info.as_ref().and_then(|f| f()) } else { None };
 
 	let kick = Arc::new(Notify::new());
 	host.sessions.lock().unwrap().insert(sid, kick.clone());
@@ -788,6 +882,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	host.links.lock().unwrap().insert(sid, (out_tx.clone(), blocked.clone()));
 	let ctx = Arc::new(Ctx {
 		sid,
+		wake,
 		pubkey,
 		out: out_tx,
 		sender: session.sender(),
@@ -798,6 +893,8 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		nack_tx: Mutex::new(None),
 		owner: AtomicBool::new(false),
 		view_only,
+		watching: AtomicBool::new(false),
+		player: AtomicU8::new(NO_PLAYER),
 		counters: host.counters.clone(),
 	});
 	// A session that crosses the internet starts WITH parity: its first losses would
@@ -883,9 +980,17 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		let on_input = {
 			let (host, ctx) = (host.clone(), ctx.clone());
 			move |ev| {
-				// Input belongs to the client that has the stream, unless it was let in to watch.
-				if ctx.owner.load(Ordering::SeqCst) && !view_only && !blocked.load(Ordering::SeqCst) {
-					host.input.lock().unwrap().handle(&ev);
+				// Input belongs to the client that has the stream, unless it was let in to watch; with a sink that
+				// takes several players also to the sessions that watch it, each on devices of its own.
+				if view_only || blocked.load(Ordering::SeqCst) {
+					return;
+				}
+				let owner = ctx.owner.load(Ordering::SeqCst);
+				if !owner && !(ctx.watching.load(Ordering::SeqCst) && host.input.lock().unwrap().players()) {
+					return;
+				}
+				if let Some(p) = player_for(&host, &ctx) {
+					host.input.lock().unwrap().handle_from(p, &ev);
 				}
 			}
 		};
@@ -956,6 +1061,18 @@ mod tests {
 		let parts: Vec<&str> = line.split(" · ").collect();
 		assert_eq!(parts[4].split_whitespace().next().unwrap().parse::<f32>().unwrap(), 14.0);
 		assert_eq!(parts[5].split_whitespace().next().unwrap().parse::<f32>().unwrap(), 11.7);
+	}
+
+	#[test]
+	fn wake_details_go_to_trusted_controllers_only() {
+		use crate::config::AuthVia;
+		for via in [AuthVia::Paired, AuthVia::Password, AuthVia::OneTime] {
+			assert!(sends_wake_info(via, false), "{via:?}");
+			assert!(!sends_wake_info(via, true), "{via:?} view-only");
+		}
+		for via in [AuthVia::Unattended, AuthVia::Operator, AuthVia::PreAuth] {
+			assert!(!sends_wake_info(via, false), "{via:?}");
+		}
 	}
 
 	#[test]

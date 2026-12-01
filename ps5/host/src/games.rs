@@ -408,14 +408,14 @@ pub mod launch {
 
 	/// The system service starts titles only for a privileged caller: while a launch runs, this process carries
 	/// the debugger's id and every capability (as other homebrew launchers do), and gets its own back after.
-	struct Privileged {
+	pub(crate) struct Privileged {
 		pid: i32,
 		authid: u64,
 		caps: [u8; 16],
 	}
 
 	impl Privileged {
-		fn take() -> Option<Privileged> {
+		pub(crate) fn take() -> Option<Privileged> {
 			unsafe {
 				let pid = getpid();
 				let authid = kernel_get_ucred_authid(pid);

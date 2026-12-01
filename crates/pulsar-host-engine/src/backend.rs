@@ -196,7 +196,37 @@ pub trait InputSink: Send {
 	/// The client is gone (or was replaced): release every key and button, neutralise or
 	/// remove the pads.
 	fn release_all(&mut self);
+
+	/// Whether this sink takes input from more than one client at once ([`handle_from`](Self::handle_from)
+	/// with players other than the stream's owner): sessions that watch a shared stream
+	/// (`BusyPolicy::Share`) then play too, each on devices of its own. Default: no — only the
+	/// owner's input arrives, as [`handle`](Self::handle).
+	fn players(&self) -> bool {
+		false
+	}
+
+	/// One event from player `player` (0..[`MAX_PLAYERS`]): the number the engine gave the session
+	/// when it first sent input. Only the stream's owner unless [`players`](Self::players).
+	fn handle_from(&mut self, player: u8, ev: &InputEvent) {
+		let _ = player;
+		self.handle(ev);
+	}
+
+	/// The next pending feedback for player `player`'s client.
+	fn feedback_for(&mut self, player: u8) -> Option<Feedback> {
+		let _ = player;
+		self.feedback()
+	}
+
+	/// Player `player`'s client is gone: release its keys and buttons, remove its devices.
+	fn release_player(&mut self, player: u8) {
+		let _ = player;
+		self.release_all();
+	}
 }
+
+/// How many clients can play at once on a sink that takes [`InputSink::players`].
+pub const MAX_PLAYERS: usize = 4;
 
 /// Host → client feedback an [`InputSink`] produces.
 #[derive(Clone, Debug, PartialEq)]
@@ -212,17 +242,23 @@ pub enum Feedback {
 	InputUnavailable { reason: String },
 	/// Any other side-channel message, sent as is.
 	Data(DataMsg),
+	/// A whole media-over-session payload, tag included, sent as is on the session (e.g. `TAG_DS5`
+	/// `Ds5Media::Slot`: a DualSense's haptics). Lossy and unordered like the rest of the media.
+	Media(Vec<u8>),
 }
 
 impl Feedback {
-	pub(crate) fn into_data(self) -> DataMsg {
-		match self {
+	/// The side-channel message for this feedback; `Err` hands back a [`Feedback::Media`] payload,
+	/// which goes on the session as media instead.
+	pub(crate) fn into_data(self) -> Result<DataMsg, Vec<u8>> {
+		Ok(match self {
 			Feedback::Rumble { slot, large, small } => DataMsg::Rumble { slot, large, small },
 			Feedback::Ds5Output { slot, report } => DataMsg::Ds5Output { slot, report },
 			Feedback::PadUnavailable { slot, reason } => DataMsg::PadUnavailable { slot, reason },
 			Feedback::InputUnavailable { reason } => DataMsg::InputUnavailable { reason },
 			Feedback::Data(m) => m,
-		}
+			Feedback::Media(p) => return Err(p),
+		})
 	}
 }
 

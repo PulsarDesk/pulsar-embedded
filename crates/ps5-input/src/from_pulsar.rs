@@ -253,11 +253,19 @@ pub fn rumble_msg(slot: u8, output: &PadOutput) -> DataMsg {
 	}
 }
 
-/// A pad's whole output (rumble, trigger effects, light bar) for a client whose controller is a DualSense.
-pub fn ds5_output_msg(slot: u8, output: &PadOutput) -> DataMsg {
+/// A pad's whole output (rumble, trigger effects, light bar) for a client whose controller is a DualSense, with the
+/// mute button's light on while `mic_muted`. The console does not put its mic mute in the virtual pad's output
+/// (none of the 12 fields changes when it toggles, 13.60): the host tracks it from the mute presses it passes on.
+pub fn ds5_output_msg(slot: u8, output: &PadOutput, mic_muted: bool) -> DataMsg {
+	/// Set-state byte 1, bit 0: the mute light field is valid; byte 8: the mute light (0 off, 1 on).
+	const MUTE_LIGHT_VALID: u8 = 0x01;
+	const MUTE_LIGHT: usize = 8;
+	let mut report = output.to_ds5_set_state();
+	report[1] |= MUTE_LIGHT_VALID;
+	report[MUTE_LIGHT] = u8::from(mic_muted);
 	DataMsg::Ds5Output {
 		slot,
-		report: output.to_ds5_set_state().to_vec(),
+		report: report.to_vec(),
 	}
 }
 
@@ -307,7 +315,7 @@ mod tests {
 		assert_eq!(all, 0x7FFF, "every bit Pulsar defines");
 		assert_eq!(
 			pad_buttons(all),
-			buttons::ALL & !(buttons::L2 | buttons::R2 | buttons::TOUCHPAD)
+			buttons::ALL & !(buttons::L2 | buttons::R2 | buttons::TOUCHPAD | buttons::MUTE)
 		);
 		assert_eq!(pad_buttons(0xFFFF_8000), 0, "bits Pulsar does not define");
 	}
@@ -729,7 +737,7 @@ mod tests {
 				small: 80
 			}
 		));
-		let DataMsg::Ds5Output { slot: 1, report } = ds5_output_msg(1, &output) else {
+		let DataMsg::Ds5Output { slot: 1, report } = ds5_output_msg(1, &output, true) else {
 			panic!("not a DualSense output")
 		};
 		// pulsar-core's own reader of that block sees the same rumble and that triggers are set.
@@ -738,5 +746,8 @@ mod tests {
 		assert!(set.has_triggers());
 		assert_eq!(set.usb_report()[1 + 10], trigger_mode::FEEDBACK);
 		assert_eq!(&set.usb_report()[1 + 44..1 + 47], &[0, 0, 255]);
+		assert_eq!((report[1] & 0x01, report[8]), (0x01, 1), "mute light on");
+		let DataMsg::Ds5Output { report, .. } = ds5_output_msg(1, &output, false) else { unreachable!() };
+		assert_eq!((report[1] & 0x01, report[8]), (0x01, 0), "mute light off");
 	}
 }

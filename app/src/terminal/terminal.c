@@ -89,6 +89,38 @@ static int newest_valid, held_valid;
  * Off: the newest picture is shown at each flip, older ones are skipped. Decoder slots: held + newest + later
  * + the one being decoded = VDEC_PICTURE_SLOTS. */
 static int pacing, later_valid;
+/* MSG_PACING mode 2: the output's variable refresh (VRR) is to be on (1) or off (0); -1 nothing to do. The screen
+ * thread asks display.c (it owns the output). */
+static int vrr_pending = -1;
+/* VRR: a picture shown again keeps the TV's refresh above its variable range's floor (about 48 Hz) when the stream
+ * sends fewer pictures (a still desktop, a 30 fps game). The repeats divide the stream's own picture interval
+ * (30 fps: one repeat, 60 Hz), so they fall between its pictures; a new picture always goes first. */
+#define VRR_LONGEST_US 20000u /* the longest wait between two flips: 50 Hz */
+static uint64_t vrr_fresh_at, vrr_interval, vrr_step;
+static uint32_t vrr_shown_again, vrr_parts;
+
+/* When the next repeat is due (0: none), from the last new picture. */
+static uint64_t vrr_due(void)
+{
+	if (!vrr_fresh_at || !vrr_interval) return 0;
+	if (vrr_shown_again + 1 < vrr_parts) return vrr_fresh_at + (uint64_t)(vrr_shown_again + 1) * vrr_step;
+	/* Past the next picture's time and none came (a still picture): every VRR_LONGEST_US. */
+	return vrr_fresh_at + vrr_interval + vrr_step / 2 + (uint64_t)(vrr_shown_again + 1 - vrr_parts) * VRR_LONGEST_US;
+}
+
+/* A new picture went to the screen at `t`. */
+static void vrr_fresh(uint64_t t)
+{
+	if (vrr_fresh_at) {
+		const uint64_t d = t - vrr_fresh_at;
+		if (d < 250000u) vrr_interval = vrr_interval ? (3 * vrr_interval + d) / 4 : d;
+	}
+	vrr_fresh_at = t;
+	vrr_shown_again = 0;
+	vrr_parts = vrr_interval ? (uint32_t)((vrr_interval + VRR_LONGEST_US - 1) / VRR_LONGEST_US) : 1;
+	if (vrr_parts == 0) vrr_parts = 1;
+	vrr_step = vrr_interval / vrr_parts;
+}
 static uint32_t skipped; /* pictures replaced before they were shown */
 /* For the 10 s log line (under `lock`): pictures replaced before they were shown; decodes longer than a 120 Hz
  * refresh, the longest one and the size of its access unit. */
@@ -395,7 +427,11 @@ static void *reader_thread(void *unused)
 			}
 			break;
 		case MSG_AUDIO:
-			if (audio_open) audio_push((const int16_t *)(const void *)p, n / 4);
+			if (audio_open) audio_push_stream((const int16_t *)(const void *)p, n / 4, 2);
+			break;
+		case MSG_AUDIO_MULTI:
+			if (audio_open && n >= 4 && (p[0] == 2 || p[0] == 8))
+				audio_push_stream((const int16_t *)(const void *)(p + 4), (n - 4) / (2u * p[0]), p[0]);
 			break;
 		case MSG_RUMBLE:
 			if (n >= 3) {
@@ -484,6 +520,8 @@ static void *reader_thread(void *unused)
 			if (n >= 1) {
 				pthread_mutex_lock(&lock);
 				pacing = p[0] != 0;
+				vrr_pending = p[0] == 2;
+				pthread_cond_signal(&wake);
 				if (!pacing && later_valid) {
 					/* Back to the newest: the waiting one replaces the older. */
 					newest = later;
@@ -495,7 +533,7 @@ static void *reader_thread(void *unused)
 				/* On: a burst of pictures queues up on the display (two flips behind the one on screen) and every one
 				 * is shown at its own refresh. Off: one flip queued, the newest picture otherwise. */
 				display_set_max_pending(p[0] ? 2 : 1);
-				log_line("frame pacing %s", p[0] ? "on" : "off");
+				log_line("frame pacing %s", p[0] == 2 ? "on with VRR" : p[0] ? "on" : "off");
 			}
 			break;
 		case MSG_FIT:
@@ -1040,7 +1078,8 @@ static void send_hello(void)
 	put16(hello + 6, FB_HEIGHT);
 	put32(hello + 8, (uint32_t)info->refresh_id);
 	const int can_120 = info->handle >= 0 && sceVideoOutIsOutputSupported(info->handle, SCE_VIDEO_OUT_REQUEST_120HZ, NULL, NULL, NULL) > 0;
-	put32(hello + 12, (uint32_t)((decoder_usable ? 1 : 0) | (audio_open ? 2 : 0) | (can_120 ? 4 : 0) | (ui_background ? 8 : 0)));
+	put32(hello + 12, (uint32_t)((decoder_usable ? 1 : 0) | (audio_open ? 2 : 0) | (can_120 ? 4 : 0) | (ui_background ? 8 : 0) |
+	                             (audio_open && audio_can_8ch() ? 16 : 0)));
 	put32(hello + 16, (uint32_t)bundled);
 	put32(hello + 20, (uint32_t)(bundled >> 32));
 	put32(hello + 24, (uint32_t)language);
@@ -1178,11 +1217,15 @@ int main(int argc, char **argv)
 		/* Wait for something to show. */
 		int now_view, changed, request, fresh = 0, redraw = 0, late = 0;
 		pthread_mutex_lock(&lock);
-		if (!view_changed && request_pending < 0 && !(view == 0 && ui.damage.count) && !(view != 0 && (newest_valid || xnewest_valid[1] || xnewest_valid[2] || xnewest_valid[3])) &&
+		if (!view_changed && request_pending < 0 && vrr_pending < 0 && !(view == 0 && ui.damage.count) &&
+		    !(view != 0 && (newest_valid || xnewest_valid[1] || xnewest_valid[2] || xnewest_valid[3])) &&
 		    !(view == 1 && ui.damage.count && held_valid)) {
+			uint64_t wait_ns = 20000000;
+			const uint64_t due = view != 0 && display_info()->vrr ? vrr_due() : 0, t_wait = now_us();
+			if (due) wait_ns = due <= t_wait ? 0 : (due - t_wait) * 1000u < wait_ns ? (due - t_wait) * 1000u : wait_ns;
 			struct timespec until;
 			clock_gettime(CLOCK_REALTIME, &until);
-			until.tv_nsec += 20000000;
+			until.tv_nsec += (long)wait_ns;
 			if (until.tv_nsec >= 1000000000) {
 				until.tv_nsec -= 1000000000;
 				++until.tv_sec;
@@ -1196,6 +1239,8 @@ int main(int argc, char **argv)
 		view_changed = 0;
 		request = request_pending;
 		request_pending = -1;
+		const int vrr_wanted = vrr_pending;
+		vrr_pending = -1;
 		if (now_view != 0) {
 			if (newest_valid) {
 				/* Newest first: what was decoded and never taken is counted, not shown. */
@@ -1236,6 +1281,24 @@ int main(int argc, char **argv)
 			link_log("display: output %ux%u, refresh id %llu", display_info()->full_width, display_info()->full_height,
 			         (unsigned long long)display_info()->refresh_id);
 			changed = 1;
+		}
+
+		if (vrr_wanted >= 0) {
+			const int was = display_info()->vrr;
+			const int got = display_set_vrr(vrr_wanted);
+			if (vrr_wanted || was)
+				link_log("display: VRR %s: now %s (0x%08x, refresh id %llu)", vrr_wanted ? "asked" : "off", got ? "variable" : "fixed",
+				         (unsigned)display_info()->vrr_rc, (unsigned long long)display_info()->refresh_id);
+		}
+		/* VRR: the picture on screen again when the stream has sent nothing new for a repeat's time. */
+
+		if (now_view != 0 && display_info()->vrr && !fresh && !redraw && !xfresh[1] && !xfresh[2] && !xfresh[3] &&
+		    (held_valid || (now_layout && (xheld_valid[1] || xheld_valid[2] || xheld_valid[3])))) {
+			const uint64_t due = vrr_due();
+			if (due && now_us() >= due) {
+				redraw = 1;
+				++vrr_shown_again;
+			}
 		}
 
 		/* The buffers' size: as asked for, or FB_WIDTH x FB_HEIGHT once the GPU cannot draw a larger one. */
@@ -1301,6 +1364,7 @@ int main(int argc, char **argv)
 				if (display_info()->in_flight > queued_max) queued_max = display_info()->in_flight;
 				convert_total_us += converted - started;
 				flip_total_us += now_us() - converted;
+				if (fresh || xfresh[1] || xfresh[2] || xfresh[3]) vrr_fresh(converted);
 				for (int k = 0; k < PANES; ++k) {
 					if (!(k ? xfresh[k] : fresh)) continue;
 					uint8_t shown[25];
@@ -1365,6 +1429,7 @@ int main(int argc, char **argv)
 				if (display_info()->in_flight > queued_max) queued_max = display_info()->in_flight;
 				convert_total_us += converted - started;
 				flip_total_us += now_us() - converted;
+				if (fresh) vrr_fresh(converted);
 				if (fresh) {
 					uint8_t shown[24];
 					memcpy(shown, &held.pts, 8);

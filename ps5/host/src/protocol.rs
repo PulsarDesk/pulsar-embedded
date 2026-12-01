@@ -56,7 +56,8 @@ pub mod kind {
 	pub const LAYOUT: u8 = 0x90;
 	/// u8 mode: a single stream of another shape is 0 stretched, 1 fitted (bars), 2 filling the screen (cut).
 	pub const FIT: u8 = 0x91;
-	/// u8 on: frame pacing (one more picture waits; one per refresh, in order).
+	/// u8 mode: frame pacing. 0 off (the newest picture), 1 paced (one more picture waits; one per refresh, in order),
+	/// 2 paced with a variable refresh rate (VRR; the title falls back to 1 when the console refuses it).
 	pub const PACING: u8 = 0x92;
 	/// u8 on, u8 sharpness (tenths of a stop): FSR 1 for a stream smaller than its place on the screen.
 	pub const FSR: u8 = 0x93;
@@ -65,6 +66,24 @@ pub mod kind {
 	pub const SCREEN: u8 = 0x94;
 	/// u16 percent: an HDR10 picture's light times this (Settings › HDR brightness; 100 = as sent).
 	pub const HDR_GAIN: u8 = 0x95;
+	/// `u8 channels (2 or 8), u8 0, u16 0`, then interleaved s16 frames at 48 kHz: the stream's sound with its
+	/// channel count. 8 = the surround port's order L, R, C, LFE, Ls, Rs, Lb, Rb; the title opens its port for the
+	/// count it gets (AUDIO is 2).
+	pub const AUDIO_MULTI: u8 = 0x96;
+}
+
+/// HELLO caps bits.
+pub mod caps {
+	/// The hardware decoder is usable.
+	pub const DECODER: u32 = 1;
+	/// The audio port is open.
+	pub const AUDIO: u32 = 2;
+	/// The output can do 120 Hz.
+	pub const CAN_120: u32 = 4;
+	/// The UI's background layer is there (UI_RECT encoding 2).
+	pub const UI_BACKGROUND: u32 = 8;
+	/// An 8-channel (7.1) audio port opened at the title's start: AUDIO_MULTI with 8 channels plays.
+	pub const AUDIO_8CH: u32 = 16;
 }
 
 /// `type, flags, reserved, length`.
@@ -94,7 +113,8 @@ pub struct Hello {
 	pub height: u16,
 	/// 3 = 59.94 Hz, 13 = 119.88 Hz.
 	pub refresh_id: u32,
-	/// Bit 0 decoder usable, bit 1 audio port open, bit 2 the output can do 120 Hz.
+	/// Bit 0 decoder usable, bit 1 audio port open, bit 2 the output can do 120 Hz, bit 3 the UI background layer,
+	/// bit 4 an 8-channel audio port opens (see [`caps`]).
 	pub caps: u32,
 	/// The build id of the host.elf the title ships (0 = unknown, or an older title).
 	pub bundled_build: u64,
@@ -241,6 +261,17 @@ pub fn video_unit_pane(pts_us: u64, keyframe: bool, unit: &[u8], pane: u8) -> Ve
 	m.extend_from_slice(&(keyframe as u32).to_le_bytes());
 	m.extend_from_slice(&(pane as u32).to_le_bytes());
 	m.extend_from_slice(unit);
+	m
+}
+
+/// AUDIO_MULTI: interleaved s16 frames of `channels` at 48 kHz.
+pub fn audio_multi(channels: u8, samples: &[i16]) -> Vec<u8> {
+	let mut m = Vec::with_capacity(HEADER + 4 + samples.len() * 2);
+	m.extend_from_slice(&header(kind::AUDIO_MULTI, 4 + samples.len() * 2));
+	m.extend_from_slice(&[channels, 0, 0, 0]);
+	for s in samples {
+		m.extend_from_slice(&s.to_le_bytes());
+	}
 	m
 }
 
@@ -421,6 +452,12 @@ mod tests {
 		assert_eq!(m, vec![0x82, 0, 0, 0, 1, 0, 0, 0, 2]);
 		assert_eq!(parse_header(m[..8].try_into().unwrap()), (0x82, 1));
 		assert_eq!(video_unit(7, true, &[9, 9]).len(), 8 + 16 + 2);
+	}
+
+	#[test]
+	fn audio_multi_carries_its_channel_count() {
+		let m = audio_multi(8, &[1, -1]);
+		assert_eq!(m, vec![0x96, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0xff, 0xff]);
 	}
 
 	#[test]

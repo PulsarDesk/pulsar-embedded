@@ -33,6 +33,78 @@ static int want_hdr;              /* the format the next open registers */
 static int64_t flip_tag;          /* flip_arg of the last submitted flip; only ever rises */
 static damage_t pending[MAX_BUFFERS]; /* per buffer: what it still lacks from the canvas */
 static int trace_flips;           /* flips still to be logged in detail (two after every open) */
+static int want_vrr;              /* variable refresh asked for (display_set_vrr) */
+static int vrr_touched;           /* the output was released once: going back pegs it */
+
+/* The VRR calls are not in the SDK's VideoOut stub: looked up in the loaded module at first use. */
+typedef int32_t (*vrr_unpeg_fn)(int32_t handle);
+typedef int32_t (*vrr_peg_fn)(int32_t handle, uint64_t reserved1, uint64_t reserved2);
+int32_t sceKernelLoadStartModule(const char *path, size_t args, const void *argp, uint32_t flags, const void *opt, int *result);
+int32_t sceKernelDlsym(int32_t module, const char *name, void **address);
+static vrr_unpeg_fn vrr_unpeg;
+static vrr_peg_fn vrr_peg;
+static int vrr_missing;
+/* The release (or peg) answers this when the output is already in that state. */
+#define VIDEO_OUT_ERROR_VRR_STATE 0x8029001cu
+
+static int vrr_load(void)
+{
+    if (vrr_unpeg && vrr_peg)
+        return 1;
+    if (vrr_missing)
+        return 0;
+    const int32_t m = sceKernelLoadStartModule("/system/common/lib/libSceVideoOut.sprx", 0, NULL, 0, NULL, NULL);
+    void *u = NULL, *p = NULL;
+    if (m < 0 || sceKernelDlsym(m, "sceVideoOutVrrUnpegFromFixedRate", &u) != 0 ||
+        sceKernelDlsym(m, "sceVideoOutVrrPegToFixedRate", &p) != 0 || !u || !p) {
+        log_line("display: VRR calls not found (module 0x%08x)", (unsigned)m);
+        vrr_missing = 1;
+        return 0;
+    }
+    vrr_unpeg = (vrr_unpeg_fn)u;
+    vrr_peg = (vrr_peg_fn)p;
+    return 1;
+}
+
+/* The open output follows want_vrr (see display_set_vrr). */
+static void vrr_apply(void)
+{
+    if (info.handle < 0)
+        return;
+    if (!want_vrr) {
+        if (vrr_touched && vrr_load()) {
+            info.vrr_rc = vrr_peg(info.handle, 0, 0);
+            log_line("display: VRR off: peg 0x%08x", (unsigned)info.vrr_rc);
+        }
+        info.vrr = 0;
+        return;
+    }
+    info.vrr = 0;
+    if (info.request != SCE_VIDEO_OUT_REQUEST_120HZ) {
+        log_line("display: VRR needs the 120 Hz output (request %d): fixed", info.request);
+        return;
+    }
+    if (!vrr_load())
+        return;
+    vrr_touched = 1;
+    info.vrr_rc = vrr_unpeg(info.handle);
+    /* "Already in that state" is a released output too. */
+    info.vrr = info.vrr_rc == 0 || (uint32_t)info.vrr_rc == VIDEO_OUT_ERROR_VRR_STATE;
+    if (!info.vrr) {
+        const int peg_rc = vrr_peg(info.handle, 0, 0);
+        log_line("display: VRR refused: unpeg 0x%08x, back to fixed: peg 0x%08x", (unsigned)info.vrr_rc, (unsigned)peg_rc);
+    } else {
+        log_line("display: VRR on: unpeg 0x%08x", (unsigned)info.vrr_rc);
+    }
+}
+
+int display_set_vrr(int on)
+{
+    want_vrr = on != 0;
+    if (info.ready)
+        vrr_apply();
+    return info.vrr;
+}
 
 const display_info_t *display_info(void)
 {
@@ -96,6 +168,11 @@ static void video_close(void)
     }
     if (info.ready)
         unregister_rc = sceVideoOutUnregisterBuffers(info.handle, 0);
+    if (info.vrr && vrr_peg) {
+        /* Fixed again for whatever opens the output next (a reopen releases it again when asked). */
+        info.vrr_rc = vrr_peg(info.handle, 0, 0);
+        info.vrr = 0;
+    }
     const int restore_rc =
         sceVideoOutConfigureOutput(info.handle, SCE_VIDEO_OUT_REQUEST_DEFAULT, NULL, NULL, NULL);
     if (restore_rc == 0) {
@@ -193,6 +270,7 @@ static int video_open(int request)
     back = 0;
     trace_flips = 2;
     all_dirty();
+    vrr_apply();
     return 0;
 }
 

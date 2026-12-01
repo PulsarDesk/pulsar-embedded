@@ -27,6 +27,10 @@ jpeg-encoder = "0.7"
 jpeg-decoder = { version = "0.3", default-features = false }
 # In-app updates: the releases of PulsarDesk/pulsar-embedded, checked and installed (shared with the app installers).
 pulsar-release = { path = "../release" }
+# Remote Play registration (`wake`): AES-128 (CFB done in `wake`), HMAC-SHA256 for its IV.
+aes = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
 
 # The console's half: capture, virtual controllers, the host engine on them.
 [target.'cfg(target_os = "freebsd")'.dependencies]
@@ -34,3 +38,5 @@ ps5-input = { path = "../../crates/ps5-input", features = ["pulsar"] }
 pulsar-host-engine = { path = "../../crates/pulsar-host-engine" }
 # Settings › Network › Run a relay on this PS5 (the same relay the desktop app can run).
 pulsar-relay = { git = "https://github.com/PulsarDesk/relay" }
+# getifaddrs (the console's MAC addresses).
+libc = "0.2"

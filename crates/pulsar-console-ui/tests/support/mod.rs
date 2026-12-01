@@ -263,6 +263,7 @@ pub fn apply_setting(s: &mut Settings, ch: &SettingChange) {
 		SettingChange::Quality(v) => s.quality = *v,
 		SettingChange::Fit(v) => s.fit = *v,
 		SettingChange::FramePacing(v) => s.frame_pacing = *v,
+		SettingChange::Surround(v) => s.surround = *v,
 		SettingChange::Upscale(v) => s.upscale = *v,
 		SettingChange::Sharpness(v) => s.sharpness = *v,
 		SettingChange::HdrBrightness(v) => s.hdr_brightness = *v,

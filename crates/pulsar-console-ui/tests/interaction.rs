@@ -952,11 +952,12 @@ fn settings_changes() {
 	rig.press(buttons::DOWN);
 	rig.press(buttons::RIGHT);
 	// Past picture, adjustment, ladder, link check, HDR, picture fit, frame pacing, upscaling, sharpening, HDR
-	// brightness and screen adaptation to the audio switch, then the stats.
+	// brightness and screen adaptation to the audio switch, then past audio quality and surround to the stats.
 	for _ in 0..12 {
 		rig.press(buttons::DOWN);
 	}
 	rig.press(buttons::CROSS);
+	rig.press(buttons::DOWN);
 	rig.press(buttons::DOWN);
 	rig.press(buttons::DOWN);
 	rig.press(buttons::RIGHT);

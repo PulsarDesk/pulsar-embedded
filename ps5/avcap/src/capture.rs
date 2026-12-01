@@ -96,6 +96,14 @@ struct Api {
 	set_bitrate: Option<unsafe extern "C" fn(Handle, *const c_void) -> c_int>,
 	open_audio: Option<unsafe extern "C" fn(*mut Handle, *const c_void, u8) -> c_int>,
 	read_audio: Option<ReadFn>,
+	/// The controller haptics channel: `OpenHaptic(h**, cfg 0x18, u8)` and `ReadHaptic(h, buffer, header 0x18,
+	/// flags)` — no capacity argument, unlike ReadAudio (docs/spec/avcap2.md, "Haptics").
+	open_haptic: Option<unsafe extern "C" fn(*mut Handle, *const c_void, u8) -> c_int>,
+	read_haptic: Option<unsafe extern "C" fn(Handle, *mut c_void, *mut c_void, u32) -> c_int>,
+	/// The controller speaker channel: `OpenPadSpk(h**, cfg 0x18, u8)` and `ReadPadSpk(h, dst, cap, header 0x20,
+	/// flags)` — from a disassembly only (ProsperoSunshine `avcap2-exports.md`), never measured.
+	open_padspk: Option<unsafe extern "C" fn(*mut Handle, *const c_void, u8) -> c_int>,
+	read_padspk: Option<ReadFn>,
 	reserve_memory: Option<unsafe extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> c_int>,
 	free_memory: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
 	ra_register: unsafe extern "C" fn(c_int, EventFn, *mut c_void) -> c_int,
@@ -208,6 +216,10 @@ unsafe fn load_api() -> Result<Api, CaptureError> {
 		set_bitrate: maybe!(sym(av, "sceAvcap2SetVideoBitrate")),
 		open_audio: maybe!(sym(av, "sceAvcap2OpenAudio")),
 		read_audio: maybe!(sym(av, "sceAvcap2ReadAudio")),
+		open_haptic: maybe!(sym(av, "sceAvcap2OpenHaptic")),
+		read_haptic: maybe!(sym(av, "sceAvcap2ReadHaptic")),
+		open_padspk: maybe!(sym(av, "sceAvcap2OpenPadSpk")),
+		read_padspk: maybe!(sym(av, "sceAvcap2ReadPadSpk")),
 		reserve_memory: maybe!(nid(av, "yN0w4tWivqs")),
 		free_memory: maybe!(nid(av, "96UQhNnBlxc")),
 		ra_register: ra_need!("kJvjeet+f9I", "register"),
@@ -377,6 +389,10 @@ pub struct Capture {
 	memory: Option<[u8; 0x40]>,
 	headers: Vec<u8>,
 	audio: AtomicIsize,
+	/// The controller haptics channel (0 = not open).
+	haptic: AtomicIsize,
+	/// The controller speaker channel (0 = not open).
+	padspk: AtomicIsize,
 	/// The audio channel was opened for PCM (else Opus).
 	audio_pcm: std::sync::atomic::AtomicBool,
 	// When the last frame became readable (TSC), for the read's timing.
@@ -426,6 +442,8 @@ impl Capture {
 			memory: None,
 			headers: Vec::new(),
 			audio: AtomicIsize::new(0),
+			haptic: AtomicIsize::new(0),
+			padspk: AtomicIsize::new(0),
 			audio_pcm: std::sync::atomic::AtomicBool::new(false),
 			last_arrival: AtomicU64::new(0),
 			pending: Mutex::new(VecDeque::new()),
@@ -962,6 +980,173 @@ impl Capture {
 	}
 }
 
+impl Capture {
+	/// Opens and starts the controller haptics channel on this session (once; later calls do nothing). What the
+	/// console's games send their DualSense's voice-coil haptics as: 47 packets a second, each 64 frames of 3 kHz
+	/// stereo f32 followed by padding (M 9.60 and 13.00, docs/spec/virtual-input.md 4.3).
+	pub fn start_haptic(&self) -> Result<(), CaptureError> {
+		let (Some(open), Some(_)) = (self.api.open_haptic, self.api.read_haptic) else {
+			return Err(CaptureError::Missing("haptic calls".into()));
+		};
+		if self.haptic.load(Ordering::SeqCst) != 0 {
+			return Ok(());
+		}
+		// size, kind 0, purpose 2 (Remote Play), encoder 2 (the only one the console takes), the session's
+		// ResourceArbitrator id.
+		let mut cfg = [0u8; 0x18];
+		cfg[..8].copy_from_slice(&0x18u64.to_le_bytes());
+		cfg[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+		cfg[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+		cfg[0x14..0x18].copy_from_slice(&(self.resource as u32).to_le_bytes());
+		let mut h: Handle = 0;
+		// SAFETY: the argument shapes measured on 9.60 and 13.00 (docs/spec/avcap2.md).
+		unsafe {
+			let rc = open(&mut h, cfg.as_ptr().cast(), 0);
+			if rc != 0 {
+				return Err(CaptureError::Call("OpenHaptic", rc));
+			}
+			let rc = (self.api.start)(h);
+			if rc != 0 {
+				(self.api.close)(h);
+				return Err(CaptureError::Call("haptic Start", rc));
+			}
+		}
+		self.haptic.store(h, Ordering::SeqCst);
+		Ok(())
+	}
+
+	/// Reads the next haptics packet into `out` (the bytes after the console's 8-byte prefix, at most 0x800),
+	/// waiting up to `timeout`. `Ok(false)`: none in that time, or the channel is not open.
+	pub fn read_haptic(&self, out: &mut Vec<u8>, timeout: Duration) -> Result<bool, CaptureError> {
+		let h = self.haptic.load(Ordering::SeqCst);
+		let Some(read) = self.api.read_haptic else { return Ok(false) };
+		if h == 0 {
+			return Ok(false);
+		}
+		const ROOM: usize = 0x808;
+		let mut buf = vec![0u8; ROOM];
+		let deadline = Instant::now() + timeout;
+		let mut header = [0u8; 0x18];
+		loop {
+			if self.revoked() {
+				return Err(CaptureError::Revoked);
+			}
+			header.fill(0);
+			header[..8].copy_from_slice(&0x18u64.to_le_bytes());
+			// SAFETY: `buf` has 0x808 bytes: the console writes the packet 8 bytes in, at most 0x800 of it.
+			let rc = unsafe { read(h, buf.as_mut_ptr().cast(), header.as_mut_ptr().cast(), 1) };
+			if rc > 0 && rc as usize <= 0x800 {
+				out.clear();
+				out.extend_from_slice(&buf[8..8 + rc as usize]);
+				return Ok(true);
+			}
+			if rc != 0 && rc != AGAIN {
+				return Err(CaptureError::Call("haptic read", rc));
+			}
+			if Instant::now() >= deadline {
+				return Ok(false);
+			}
+			std::thread::sleep(Duration::from_millis(2));
+		}
+	}
+}
+
+impl Capture {
+	/// Opens and starts the controller speaker channel with `encoder` (the field the haptics channel takes 2 in).
+	/// Diagnostic: the call shape is from a disassembly and was never run by anyone.
+	pub fn start_pad_speaker(&self, encoder: u32) -> Result<(), CaptureError> {
+		self.start_pad_speaker_with(0, 2, encoder)
+	}
+
+	/// [`start_pad_speaker`](Self::start_pad_speaker) with the config's kind and purpose too (diagnostics).
+	pub fn start_pad_speaker_with(&self, kind: u32, purpose: u32, encoder: u32) -> Result<(), CaptureError> {
+		self.start_pad_speaker_raw([kind, purpose, encoder, self.resource as u32], 0)
+	}
+
+	/// The capture session's ResourceArbitrator id.
+	pub fn resource(&self) -> u32 {
+		self.resource as u32
+	}
+
+	/// Opens the controller speaker channel with the four config words after its size and the third argument as
+	/// given (diagnostics: looking for the shape the console takes).
+	pub fn start_pad_speaker_raw(&self, words: [u32; 4], flag: u8) -> Result<(), CaptureError> {
+		let (Some(open), Some(_)) = (self.api.open_padspk, self.api.read_padspk) else {
+			return Err(CaptureError::Missing("pad speaker calls".into()));
+		};
+		if self.padspk.load(Ordering::SeqCst) != 0 {
+			return Ok(());
+		}
+		let mut cfg = [0u8; 0x18];
+		cfg[..8].copy_from_slice(&0x18u64.to_le_bytes());
+		for (i, w) in words.iter().enumerate() {
+			cfg[8 + 4 * i..12 + 4 * i].copy_from_slice(&w.to_le_bytes());
+		}
+		let mut h: Handle = 0;
+		// SAFETY: the shape of the export table (`(h**, cfg*0x18, u8)`); a diagnostic run.
+		unsafe {
+			let rc = open(&mut h, cfg.as_ptr().cast(), flag);
+			if rc != 0 {
+				return Err(CaptureError::Call("OpenPadSpk", rc));
+			}
+			let rc = (self.api.start)(h);
+			if rc != 0 {
+				(self.api.close)(h);
+				return Err(CaptureError::Call("pad speaker Start", rc));
+			}
+		}
+		self.padspk.store(h, Ordering::SeqCst);
+		Ok(())
+	}
+
+	/// Closes the controller speaker channel if it is open.
+	pub fn stop_pad_speaker(&self) {
+		let h = self.padspk.swap(0, Ordering::SeqCst);
+		if h != 0 {
+			// SAFETY: a handle this capture opened; nobody reads it once swapped out.
+			unsafe {
+				(self.api.stop)(h);
+				(self.api.close)(h);
+			}
+		}
+	}
+
+	/// Reads the next controller speaker packet into `out` and its 0x20-byte header into `header`, waiting up to
+	/// `timeout`. `Ok(false)`: none in that time.
+	pub fn read_pad_speaker(&self, out: &mut Vec<u8>, header: &mut [u8; 0x20], timeout: Duration) -> Result<bool, CaptureError> {
+		let h = self.padspk.load(Ordering::SeqCst);
+		let Some(read) = self.api.read_padspk else { return Ok(false) };
+		if h == 0 {
+			return Ok(false);
+		}
+		const CAP: usize = 0x4000;
+		out.clear();
+		out.reserve(CAP);
+		let deadline = Instant::now() + timeout;
+		loop {
+			if self.revoked() {
+				return Err(CaptureError::Revoked);
+			}
+			header.fill(0);
+			header[..8].copy_from_slice(&0x20u64.to_le_bytes());
+			// SAFETY: `out` has CAP bytes reserved, the header 0x20.
+			let rc = unsafe { read(h, out.as_mut_ptr().cast(), CAP, header.as_mut_ptr().cast(), 1) };
+			if rc > 0 && rc as usize <= CAP {
+				// SAFETY: the read wrote `rc` bytes.
+				unsafe { out.set_len(rc as usize) };
+				return Ok(true);
+			}
+			if rc != 0 && rc != AGAIN {
+				return Err(CaptureError::Call("pad speaker read", rc));
+			}
+			if Instant::now() >= deadline {
+				return Ok(false);
+			}
+			std::thread::sleep(Duration::from_millis(2));
+		}
+	}
+}
+
 /// Whether an access unit starts with a parameter set (the console's encoder sends no delimiters).
 fn starts_with_parameter_set(au: &[u8], hevc: bool) -> bool {
 	let at = if au.starts_with(&[0, 0, 0, 1]) {
@@ -984,6 +1169,14 @@ impl Drop for Capture {
 		let api = self.api;
 		// SAFETY: each call undoes a stage this session reached, in the order of docs/spec/avcap2.md.
 		unsafe {
+			// The haptics channel first, then the sound, then the picture (the order the reference closes in).
+			for ch in [&self.haptic, &self.padspk] {
+				let h = ch.swap(0, Ordering::SeqCst);
+				if h != 0 {
+					(api.stop)(h);
+					(api.close)(h);
+				}
+			}
 			let audio = self.audio.swap(0, Ordering::SeqCst);
 			if audio != 0 {
 				(api.stop)(audio);

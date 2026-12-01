@@ -48,6 +48,13 @@ pub struct Ps5Media {
 }
 
 impl Ps5Media {
+	/// The capture running now and its session number (a new number = a new capture session), for the haptics
+	/// reader (`haptics.rs`), which opens its channel on the same session.
+	pub fn capture_now(&self) -> Option<(Arc<Capture>, u32)> {
+		let cap = self.shared.current()?;
+		Some((cap, self.shared.epoch.load(Ordering::SeqCst)))
+	}
+
 	pub fn new() -> Ps5Media {
 		Ps5Media {
 			shared: Arc::new(Shared {
@@ -100,7 +107,9 @@ fn config_for(p: &VideoParams, output_mode: u32) -> VideoConfig {
 		fps60: p.fps == 0 || p.fps > 45,
 		average_bps: average.min(peak),
 		peak_bps: peak,
-		ten_bit: false,
+		// HDR10 (HEVC Main 10, BT.2020, PQ) when the client asks for it: the encoder converts what the console
+		// outputs, SDR or HDR (docs/spec/avcap2.md, "HDR"). H.264 has no 10-bit mode on the console.
+		ten_bit: p.hdr && p.codec == Codec::H265,
 	}
 }
 
@@ -131,7 +140,7 @@ impl VideoSource for Ps5Media {
 		// What the output holds now; a stream asked for more is opened at what it holds then.
 		let mode = known_output_mode();
 		let (w, h) = size_for(Size::P2160, mode).max(size_for(Size::P1440, mode)).dimensions();
-		let codec = |codec, rfi| CodecCaps { codec, max_width: w, max_height: h, fps: vec![60, 30], rfi, rfi_max_frames: if rfi { RFI_MAX_FRAMES } else { 0 }, hdr: false };
+		let codec = |codec, rfi| CodecCaps { codec, max_width: w, max_height: h, fps: vec![60, 30], rfi, rfi_max_frames: if rfi { RFI_MAX_FRAMES } else { 0 }, hdr: codec == Codec::H265 };
 		SourceCaps { codecs: vec![codec(Codec::H265, true), codec(Codec::H264, false)], encoder_label: "PS5 hardware encoder".into(), display_name: "PS5".into() }
 	}
 
@@ -163,7 +172,7 @@ impl VideoSource for Ps5Media {
 		let epoch = self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1;
 		*self.shared.capture.write().unwrap() = Some(cap.clone());
 		let (width, height) = cfg.size.dimensions();
-		let actual = VideoParams { width, height, fps: if cfg.fps60 { 60 } else { 30 }, kbps: cfg.average_bps / 1000, max_kbps: cfg.peak_bps / 1000, hdr: false, ..p.clone() };
+		let actual = VideoParams { width, height, fps: if cfg.fps60 { 60 } else { 30 }, kbps: cfg.average_bps / 1000, max_kbps: cfg.peak_bps / 1000, hdr: cfg.ten_bit, ..p.clone() };
 		Ok(VideoStream {
 			actual,
 			reader: Box::new(Reader { shared: self.shared.clone(), cfg, capture: Some(cap), epoch, lost_at: None, next_try: Instant::now(), stats: Stats::default(), snap_wanted: false }),

@@ -31,6 +31,9 @@ typedef struct {
     int resolution_rc;      /* sceVideoOutGetResolutionStatus */
     uint32_t full_width, full_height, pane_width, pane_height;
     uint64_t refresh_id;    /* 3 = 59.94 Hz, 13 = 119.88 Hz, 35 = 89.91 Hz */
+    int vrr;                /* 1: the output was released from its fixed rate (variable refresh asked for and the
+                             * call took it; the TV may still run fixed: the call does not prove it) */
+    int vrr_rc;             /* last unpeg (or peg) result; 0 before any */
 
     uint32_t frames;        /* flips submitted and waited for */
     uint64_t flips_completed; /* flip status word 0: flips the system completed */
@@ -86,6 +89,12 @@ int display_set_hdr(int on);
  * that does not fit or is refused falls back to FB_WIDTH x FB_HEIGHT. Returns the height now in force, or a negative
  * error. Larger than the canvas needs display_gpu_blit. */
 int display_set_size(uint32_t width, uint32_t height);
+
+/* Variable refresh rate (VRR) on (1) or off (0), for this and every later open: on releases the output from its
+ * fixed rate (sceVideoOutVrrUnpegFromFixedRate) when the 120 Hz output is in force, off pegs it again
+ * (sceVideoOutVrrPegToFixedRate) if it was released. A refused release leaves the output fixed. Returns
+ * display_info()->vrr. The title declares VRR in param.json (attribute3 0x40000). */
+int display_set_vrr(int on);
 
 /* Re-read the output resolution and refresh id into display_info(). */
 void display_update_status(void);

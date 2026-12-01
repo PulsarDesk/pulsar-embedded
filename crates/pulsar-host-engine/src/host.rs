@@ -51,7 +51,15 @@ pub struct HostExtras {
 	pub games: Option<Arc<dyn GameLibrary>>,
 	/// This host's picture for the clients' lists (a small PNG or JPEG, at most 14 KB).
 	pub avatar: Option<Vec<u8>>,
+	/// How a client wakes this host from rest mode (a PS5's Remote Play registration): asked at the start of each
+	/// trusted session (paired, or let in with the password or the one-time password, never a view-only one) and,
+	/// when it answers, sent to that client as `DataMsg::WakeInfo`. `None` = this host cannot be woken that way.
+	pub wake_info: Option<WakeInfoFn>,
 }
+
+/// Answers the wake details of a host: its MAC address (as the console reports it) and the DDP `user-credential`
+/// ([`pulsar_core::wake`]), or `None` while there are none (not registered yet).
+pub type WakeInfoFn = Arc<dyn Fn() -> Option<(String, u64)> + Send + Sync>;
 
 /// The stream the owner runs, for sessions that watch it.
 #[derive(Clone)]
@@ -120,6 +128,8 @@ pub(crate) struct HostShared {
 	pub sessions: Mutex<HashMap<u64, Arc<Notify>>>,
 	pub files: Option<crate::files::FsRoots>,
 	pub games: Option<Arc<dyn GameLibrary>>,
+	/// See [`HostExtras::wake_info`].
+	pub wake_info: Option<WakeInfoFn>,
 	/// [`BusyPolicy::Share`]: the stream that runs (its encoder side and what clients are told about it) and the
 	/// sessions watching it (their video and audio forwarders' intakes).
 	pub live: Mutex<Option<LiveStream>>,
@@ -133,6 +143,8 @@ pub(crate) struct HostShared {
 	pub pairing: Option<std::path::PathBuf>,
 	/// Devices let in: key -> (live sessions, when the last one was let in). See `preauthorized`.
 	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
+	/// Player numbers in use: the session that has each (see `session::player_for`).
+	pub players: Mutex<[Option<u64>; crate::backend::MAX_PLAYERS]>,
 }
 
 /// How long a let-in device may connect again without the password (a reconnect after a drop, a
@@ -286,12 +298,14 @@ impl Host {
 			files: extras.files,
 			games: extras.games,
 			avatar: extras.avatar,
+			wake_info: extras.wake_info,
 			name: name.clone(),
 			live: Mutex::new(None),
 			watchers: Mutex::new(HashMap::new()),
 			counters: Arc::new(StreamCounters::default()),
 			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
 			preauth: Mutex::new(HashMap::new()),
+			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),
 		});
 		events(HostEvent::Listening { port });
 		events(HostEvent::OneTimePassword(shared.gate.otp()));

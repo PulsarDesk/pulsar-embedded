@@ -52,6 +52,8 @@ pub(crate) enum Row {
 	Ladder,
 	Probe,
 	AudioQuality,
+	/// 5.1 / 7.1 sound.
+	Surround,
 	PortMapping,
 	LocalPort,
 	LocalRelay,
@@ -105,6 +107,7 @@ const TABS: [(&str, &[Row]); 7] = [
 			Row::ScreenAdapt,
 			Row::Audio,
 			Row::AudioQuality,
+			Row::Surround,
 			Row::ShowStats,
 		],
 	),
@@ -177,7 +180,7 @@ const RESOLUTIONS: [Resolution; 5] = [
 	Resolution::P1440,
 	Resolution::P2160,
 ];
-const RATES: [FpsPref; 4] = [FpsPref::Auto, FpsPref::F30, FpsPref::F60, FpsPref::F120];
+const RATES: [FpsPref; 5] = [FpsPref::Auto, FpsPref::F30, FpsPref::F60, FpsPref::F90, FpsPref::F120];
 const LANGUAGES: [Language; 5] = [Language::Auto, Language::English, Language::Turkish, Language::Russian, Language::Kazakh];
 
 const ROW_X: i32 = SAFE_X;
@@ -239,6 +242,8 @@ pub(crate) fn kind(row: Row) -> Kind {
 		| Row::Sharpness
 		| Row::HdrBrightness
 		| Row::AudioQuality
+		| Row::Surround
+		| Row::FramePacing
 		| Row::PadEmulation
 		| Row::Vibration
 		| Row::MouseSpeed
@@ -262,7 +267,6 @@ pub(crate) fn kind(row: Row) -> Kind {
 		| Row::Ds5Haptics
 		| Row::Ds5Degrade
 		| Row::TouchpadMouse
-		| Row::FramePacing
 		| Row::Upscale
 		| Row::ScreenAdapt
 		| Row::HostAudio => Kind::Toggle,
@@ -310,6 +314,7 @@ pub(crate) fn label(row: Row) -> &'static str {
 		Row::Ladder => "Lower the resolution on a weak link",
 		Row::Probe => "Measure the link first",
 		Row::AudioQuality => "Audio quality",
+		Row::Surround => "Surround sound",
 		Row::PortMapping => "Open a port on the router",
 		Row::LocalPort => "Local port",
 		Row::LocalRelay => "Run a relay on this PS5",
@@ -334,7 +339,7 @@ fn help(row: Row) -> &'static str {
 	match row {
 		Row::Codec => "The video format the host sends. HEVC looks sharper at the same bitrate, H.264 works with every host. Auto picks the best one both sides support.",
 		Row::Resolution => "The picture size asked from the host. Auto follows the host\u{2019}s screen. With 1440p and 4K, Pulsar draws in 4K (the console scales it to your TV).",
-		Row::Fps => "How many pictures per second are asked for. 120 needs a 120 Hz TV and a fast network.",
+		Row::Fps => "How many pictures per second are asked for. 90 and 120 need a 120 Hz TV and a fast network; 90 is smoothest with Frame pacing on Paced + VRR.",
 		Row::Bitrate => "More bitrate gives a cleaner picture and needs a faster network. Auto adapts to the connection while you play.",
 		Row::Audio => "Play the sound of the other device on this PS5.",
 		Row::ShowStats => "Show resolution, frame rate, bitrate and ping in a small strip at the top of the stream.",
@@ -359,12 +364,13 @@ fn help(row: Row) -> &'static str {
 		Row::Upscale => "A stream smaller than its place on the TV is upscaled on the console's GPU with AMD FidelityFX Super Resolution 1 instead of stretched.",
 		Row::Sharpness => "How much FSR sharpens the upscaled picture.",
 		Row::HdrBrightness => "Brightens an HDR stream on the TV. A computer desktop in HDR is shown at its SDR brightness and can look dim and pale; this raises it. The brightest parts may clip.",
-		Row::FramePacing => "Shows the pictures one per refresh, in the order they came: less judder on an uneven link, one frame more delay.",
+		Row::FramePacing => "Paced shows the pictures one per refresh, in the order they came: less judder on an uneven link, one frame more delay. Paced + VRR also lets a VRR TV follow the stream\u{2019}s own frame rate (VRR on in the PS5\u{2019}s screen settings). Off shows the newest picture at once.",
 		Row::Fit => "For a host screen of another shape than the TV: Fit shows it whole with black bars, Stretch fills the TV, Fill cuts off what does not fit.",
 		Row::Quality => "Automatic and Speed keep the delay lowest, for games. Quality gives a sharper picture with a little more delay, for working on a desktop.",
 		Row::Adaptive => "The bitrate follows the link: it goes down when packets are lost and back up when the link allows. Off: it stays where it started.",
 		Row::Ladder => "On a weak link the resolution and the frame rate step down too, so the picture stays smooth.",
 		Row::Probe => "Measures the link for about a second before the stream starts, so it begins at a bitrate the link can carry.",
+		Row::Surround => "Asks the host for 5.1 or 7.1 sound for this PS5\u{2019}s surround output. A host that cannot send it sends stereo. Surround sound is always compressed.",
 		Row::AudioQuality => "Automatic: uncompressed sound when the host can send it, else the best compressed. Standard (128 kbit/s) and High (320 kbit/s) are compressed; Raw is uncompressed (about 1.5 Mbit/s).",
 		Row::NetMode => "Automatic connects directly when it can and through the relay otherwise. P2P only never uses the relay\u{2019}s traffic path; Relay only always does (it works behind any router, with a little more delay).",
 		Row::PortMapping => "Asks the router (UPnP / NAT-PMP) to open this PS5\u{2019}s port, so devices outside this network can connect directly instead of through the relay.",
@@ -458,6 +464,7 @@ impl Ui {
 			SettingChange::Ladder(v) => st.ladder = *v,
 			SettingChange::Probe(v) => st.probe = *v,
 			SettingChange::AudioQuality(v) => st.audio_quality = *v,
+			SettingChange::Surround(v) => st.surround = *v,
 			SettingChange::PortMapping(v) => st.port_mapping = *v,
 			SettingChange::LocalPort(v) => st.local_port = *v,
 			SettingChange::LocalRelay(v) => st.local_relay = *v,
@@ -483,7 +490,7 @@ impl Ui {
 		match row {
 			Row::Codec => names(&["Auto", "HEVC (H.265)", "H.264"]),
 			Row::Resolution => names(&["Auto", "720p", "1080p", "1440p", "4K"]),
-			Row::Fps => names(&["Auto", "30 fps", "60 fps", "120 fps"]),
+			Row::Fps => names(&["Auto", "30 fps", "60 fps", "90 fps", "120 fps"]),
 			Row::Bitrate => BITRATES.iter().map(|v| bitrate_label(l, *v)).collect(),
 			// Each language by its own name; "Auto" in the language shown now.
 			Row::Language => vec![
@@ -508,6 +515,8 @@ impl Ui {
 				.chain(self.app.saved.iter().map(|h| if h.name.trim().is_empty() { widgets::group_id(&h.id) } else { h.name.clone() }))
 				.collect(),
 			Row::AudioQuality => names(&["Automatic", "Standard", "High", "Raw"]),
+			Row::Surround => names(&["Off", "5.1", "7.1"]),
+			Row::FramePacing => names(&["Off", "Paced", "Paced + VRR"]),
 			_ => Vec::new(),
 		}
 	}
@@ -536,6 +545,8 @@ impl Ui {
 			Row::HostMaxMbps => HOST_MBPS.iter().position(|v| *v == st.host_max_mbps).unwrap_or(0),
 			Row::Autoconnect => self.app.saved.iter().position(|h| h.id == st.autoconnect).map(|i| i + 1).unwrap_or(0),
 			Row::AudioQuality => AudioPref::ALL.iter().position(|v| *v == st.audio_quality).unwrap_or(0),
+			Row::Surround => SurroundPref::ALL.iter().position(|v| *v == st.surround).unwrap_or(0),
+			Row::FramePacing => PacingMode::ALL.iter().position(|v| *v == st.frame_pacing).unwrap_or(0),
 			// A value between two steps counts as the step above it.
 			Row::Bitrate => BITRATES
 				.iter()
@@ -570,6 +581,8 @@ impl Ui {
 				i => self.app.saved.get(i - 1).map(|h| h.id.clone()).unwrap_or_default(),
 			}),
 			Row::AudioQuality => SettingChange::AudioQuality(AudioPref::ALL[idx.min(AudioPref::ALL.len() - 1)]),
+			Row::Surround => SettingChange::Surround(SurroundPref::ALL[idx.min(SurroundPref::ALL.len() - 1)]),
+			Row::FramePacing => SettingChange::FramePacing(PacingMode::ALL[idx.min(PacingMode::ALL.len() - 1)]),
 			_ => return,
 		};
 		let same = match &ch {
@@ -591,6 +604,8 @@ impl Ui {
 			SettingChange::HostMaxMbps(v) => *v == self.settings.host_max_mbps,
 			SettingChange::Autoconnect(v) => *v == self.settings.autoconnect,
 			SettingChange::AudioQuality(v) => *v == self.settings.audio_quality,
+			SettingChange::Surround(v) => *v == self.settings.surround,
+			SettingChange::FramePacing(v) => *v == self.settings.frame_pacing,
 			_ => false,
 		};
 		if !same {
@@ -611,7 +626,6 @@ impl Ui {
 			Row::Ds5Haptics => self.settings.ds5_haptics,
 			Row::Ds5Degrade => self.settings.ds5_degrade,
 			Row::TouchpadMouse => self.settings.touchpad_mouse,
-			Row::FramePacing => self.settings.frame_pacing,
 			Row::Upscale => self.settings.upscale,
 			Row::ScreenAdapt => self.settings.screen_adapt,
 			Row::HostAudio => self.settings.host_audio,
@@ -644,7 +658,6 @@ impl Ui {
 			Row::Ds5Haptics => SettingChange::Ds5Haptics(on),
 			Row::Ds5Degrade => SettingChange::Ds5Degrade(on),
 			Row::TouchpadMouse => SettingChange::TouchpadMouse(on),
-			Row::FramePacing => SettingChange::FramePacing(on),
 			Row::Upscale => SettingChange::Upscale(on),
 			Row::ScreenAdapt => SettingChange::ScreenAdapt(on),
 			Row::HostAudio => SettingChange::HostAudio(on),
@@ -670,7 +683,7 @@ impl Ui {
 			Row::PortMapping => self.settings.net_mode != NetMode::RelayOnly,
 			// A fixed bitrate does not move: nothing to adjust.
 			Row::Adaptive | Row::Ladder => self.settings.bitrate_mbps == 0,
-			Row::AudioQuality => self.settings.audio,
+			Row::AudioQuality | Row::Surround => self.settings.audio,
 			// The DualSense's own features need the DualSense.
 			Row::Ds5Triggers | Row::Ds5Haptics | Row::Ds5Degrade => self.settings.pad_emulation == PadEmulation::Auto,
 			Row::VibrationTest => self.settings.vibration > 0,
@@ -684,7 +697,7 @@ impl Ui {
 		let l = self.lang();
 		match row {
 			Row::Bitrate => bitrate_label(l, self.settings.bitrate_mbps),
-			Row::Codec | Row::Resolution | Row::Fps | Row::Language | Row::MenuVibrationStrength | Row::UpdateCheck | Row::NetMode | Row::Quality | Row::Fit | Row::Sharpness | Row::HdrBrightness | Row::AudioQuality | Row::PadEmulation | Row::Vibration | Row::MouseSpeed | Row::HostMaxMbps | Row::Autoconnect => self
+			Row::Codec | Row::Resolution | Row::Fps | Row::Language | Row::MenuVibrationStrength | Row::UpdateCheck | Row::NetMode | Row::Quality | Row::Fit | Row::Sharpness | Row::HdrBrightness | Row::AudioQuality | Row::Surround | Row::FramePacing | Row::PadEmulation | Row::Vibration | Row::MouseSpeed | Row::HostMaxMbps | Row::Autoconnect => self
 				.row_options(row)
 				.get(self.row_index(row))
 				.cloned()

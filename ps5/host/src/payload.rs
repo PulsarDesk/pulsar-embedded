@@ -208,7 +208,7 @@ impl pulsar_host_engine::GameLibrary for Ps5Games {
 
 /// This console's address on the local network: the source address the system picks for a public destination
 /// (nothing is sent).
-fn local_ip() -> Option<std::net::IpAddr> {
+pub(crate) fn local_ip() -> Option<std::net::IpAddr> {
 	let sock = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
 	sock.connect(("8.8.8.8", 80)).ok()?;
 	sock.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
@@ -394,7 +394,14 @@ impl HostManager {
 			st.name = config.core.device_name.clone();
 		}
 		let media = Ps5Media::new();
-		let backends = Backends { video: Arc::new(media.clone()), audio: Some(Arc::new(media)), input: Box::new(Ps5Input::new()), input_features: Vec::new() };
+		// A DualSense client's HD haptics: the console's haptics channel, read on the running capture.
+		crate::haptics::spawn(media.clone());
+		// "ds5": the input sink takes a client's DualSense as is (`InputEvent::Ds5Input`: touchpad, motion, every
+		// button on the virtual pad) and sends the game's rumble, light bar and trigger effects back as
+		// `DataMsg::Ds5Output`. A client then drives its pad as a DualSense, which also turns on its headset jack route
+		// (the session audio in the pad's headphones). No pad speaker, haptics or mic stream comes from the console.
+		let input_features = vec![pulsar_client_engine::pulsar_core::input::ds5::wire::FEAT_DS5.to_string()];
+		let backends = Backends { video: Arc::new(media.clone()), audio: Some(Arc::new(media)), input: Box::new(Ps5Input::new()), input_features };
 		// A client's file manager sees these folders; its game list is the installed games.
 		let files = pulsar_host_engine::FsRoots(vec![
 			(String::from("data"), "/data".into()),
@@ -420,6 +427,8 @@ impl HostManager {
 			files: Some(files),
 			games: Some(Arc::new(Ps5Games { library: crate::games::Library::new(), avatar: avatar.clone() })),
 			avatar,
+			// Trusted clients learn how to wake the console from rest mode (`crate::wake`).
+			wake_info: Some(Arc::new(crate::wake::current)),
 			..HostExtras::default()
 		};
 		let result = Host::start(config, backends, events, extras).await;
@@ -887,6 +896,8 @@ async fn run(listener: TcpListener) -> Result<(), String> {
 		rt: tokio::runtime::Handle::current(),
 		local_relay: Arc::new(Mutex::new((pulsar_console_ui::LocalRelay::Off, None))),
 	});
+	// The Remote Play registration that lets clients wake the console (its own thread when one is needed).
+	crate::wake::start(std::path::Path::new(DIR));
 	if HostConfig::load(DIR).core.use_local_relay {
 		manager.run_local_relay(true);
 	}

@@ -46,7 +46,7 @@ pub use types::{
 
 /// Re-exported so an app needs no direct dependency for the types in the signatures.
 pub use pulsar_core;
-pub use pulsar_core::audio::AudioQuality;
+pub use pulsar_core::audio::{AudioQuality, ChannelLayout};
 pub use pulsar_core::input::{button, GamepadKind, GamepadState};
 pub use pulsar_rtp::Codec;
 

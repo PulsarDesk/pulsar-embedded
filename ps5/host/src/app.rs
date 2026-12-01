@@ -5,11 +5,11 @@
 //! Portable: the same code runs against the simulator on a PC (`ps5/sim`).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pulsar_client_engine::pulsar_core::audio::AudioQuality;
+use pulsar_client_engine::pulsar_core::audio::{AudioQuality, ChannelLayout};
 use pulsar_client_engine::{
 	button, AudioFrame, Client, ClientConfig, ClientError, ClientEvent, Codec, ConnectParams, EndReason, GamepadKind, GamepadState, MediaSink, Target,
 	VideoFrame,
@@ -179,10 +179,10 @@ pub struct Options {
 // --- what is kept on disk --------------------------------------------------------------------------------------
 
 fn settings_json(s: &Settings) -> serde_json::Value {
-	serde_json::json!({
+	let mut v = serde_json::json!({
 		"codec": match s.codec { CodecPref::Auto => "auto", CodecPref::H265 => "h265", CodecPref::H264 => "h264" },
 		"resolution": match s.resolution { Resolution::Auto => 0, Resolution::P720 => 720, Resolution::P1080 => 1080, Resolution::P1440 => 1440, Resolution::P2160 => 2160 },
-		"fps": match s.fps { FpsPref::Auto => 0, FpsPref::F30 => 30, FpsPref::F60 => 60, FpsPref::F120 => 120 },
+		"fps": match s.fps { FpsPref::Auto => 0, FpsPref::F30 => 30, FpsPref::F60 => 60, FpsPref::F90 => 90, FpsPref::F120 => 120 },
 		"bitrate_mbps": s.bitrate_mbps,
 		"audio": s.audio,
 		"show_stats": s.show_stats,
@@ -195,7 +195,7 @@ fn settings_json(s: &Settings) -> serde_json::Value {
 		"net_mode": s.net_mode.key(),
 		"quality": s.quality.key(),
 		"fit": s.fit.key(),
-		"frame_pacing": s.frame_pacing,
+		"frame_pacing": s.frame_pacing.key(),
 		"upscale": s.upscale,
 		"sharpness": s.sharpness,
 		"hdr_brightness": s.hdr_brightness,
@@ -227,7 +227,10 @@ fn settings_json(s: &Settings) -> serde_json::Value {
 			Language::Russian => "ru",
 			Language::Kazakh => "kk",
 		},
-	})
+	});
+	// (Outside the macro: one more key there passes its recursion limit.)
+	v["surround"] = s.surround.key().into();
+	v
 }
 
 fn settings_from(v: &serde_json::Value, base: Settings) -> Settings {
@@ -252,6 +255,7 @@ fn settings_from(v: &serde_json::Value, base: Settings) -> Settings {
 		s.fps = match f {
 			30 => FpsPref::F30,
 			60 => FpsPref::F60,
+			90 => FpsPref::F90,
 			120 => FpsPref::F120,
 			_ => FpsPref::Auto,
 		};
@@ -288,6 +292,17 @@ fn settings_from(v: &serde_json::Value, base: Settings) -> Settings {
 	if let Some(a) = v.get("audio_quality").and_then(|a| a.as_str()) {
 		s.audio_quality = pulsar_console_ui::AudioPref::from_key(a);
 	}
+	if let Some(a) = v.get("surround").and_then(|a| a.as_str()) {
+		s.surround = pulsar_console_ui::SurroundPref::from_key(a);
+	}
+	// A name; an older version kept on / off (on = paced).
+	match v.get("frame_pacing") {
+		Some(serde_json::Value::String(k)) => s.frame_pacing = pulsar_console_ui::PacingMode::from_key(k),
+		Some(serde_json::Value::Bool(on)) => {
+			s.frame_pacing = if *on { pulsar_console_ui::PacingMode::Paced } else { pulsar_console_ui::PacingMode::Off }
+		}
+		_ => {}
+	}
 	if let Some(p) = v.get("pad_emulation").and_then(|p| p.as_str()) {
 		s.pad_emulation = pulsar_console_ui::PadEmulation::from_key(p);
 	}
@@ -311,7 +326,6 @@ fn settings_from(v: &serde_json::Value, base: Settings) -> Settings {
 		("ds5_haptics", &mut s.ds5_haptics),
 		("ds5_degrade", &mut s.ds5_degrade),
 		("touchpad_mouse", &mut s.touchpad_mouse),
-		("frame_pacing", &mut s.frame_pacing),
 		("upscale", &mut s.upscale),
 		("screen_adapt", &mut s.screen_adapt),
 		("stats_detail", &mut s.stats_detail),
@@ -461,6 +475,8 @@ struct Shared {
 	info: std::sync::Mutex<Option<StreamInfo>>,
 	/// HDR10 was asked for (it can change on the session).
 	hdr: AtomicBool,
+	/// The sound's channels asked for: 2, 6 (5.1) or 8 (7.1) (it can change on the session).
+	audio_channels: AtomicU8,
 }
 
 /// Media straight from the engine's receive task into the title's socket queue.
@@ -477,6 +493,9 @@ struct TermSink {
 	/// For hosts that send Opus; made at the first such packet.
 	opus: Option<crate::opus::Decoder>,
 	opus_failed: bool,
+	/// For a stream asked for in 5.1 / 7.1; made at the first Opus packet of such a stream.
+	surround: Option<crate::opus::Surround>,
+	surround_failed: bool,
 	/// HEVC whose slice headers carry an extension the console's decoder refuses: taken out.
 	hevc_fix: crate::hevc_fix::Fixer,
 	/// Debugging: the main screen's first HEVC units as received go to `<dir>/stream.h265` while `<dir>/dump`
@@ -488,6 +507,67 @@ struct TermSink {
 impl TermSink {
 	fn terminal(&self) -> Option<Terminal> {
 		self.current.lock().unwrap().clone()
+	}
+
+	/// A packet of a stream asked for in surround: false when the stream is stereo (asked so, or no surround
+	/// decoder), for the stereo path. Surround goes to the title as 8-channel AUDIO_MULTI; a packet the host sent
+	/// in stereo meanwhile goes on the first two channels, until the stream counts as stereo (then plain AUDIO,
+	/// and the title's port goes back to stereo).
+	fn surround_audio(&mut self, terminal: &Terminal, frame: &AudioFrame) -> bool {
+		let channels = self.shared.audio_channels.load(Ordering::Relaxed) as usize;
+		if channels <= 2 {
+			self.surround = None;
+			return false;
+		}
+		if self.surround.as_ref().is_some_and(|s| s.channels() != channels) {
+			self.surround = None;
+			self.surround_failed = false;
+		}
+		if self.surround.is_none() && !self.surround_failed {
+			self.surround = crate::opus::Surround::new(channels);
+			self.surround_failed = self.surround.is_none();
+			log!(
+				"stream: {channels}-channel Opus asked for; surround decoder {}",
+				if self.surround_failed { "not available: stereo" } else { "ready" }
+			);
+		}
+		let Some(decoder) = &mut self.surround else { return false };
+		if frame.restart {
+			// A new request (perhaps another host output): surround is tried again.
+			decoder.fallback.reset();
+		}
+		let mut samples = Vec::with_capacity(960 * crate::opus::PORT_CHANNELS);
+		let mut layout = crate::opus::Decoded::Nothing;
+		if !frame.restart {
+			for _ in 0..frame.lost_before.min(4) {
+				let before = samples.len();
+				match decoder.decode(None, &mut samples) {
+					crate::opus::Decoded::Nothing => {}
+					d if layout == crate::opus::Decoded::Nothing || d == layout => layout = d,
+					// (The stream just turned stereo: what was concealed in 8 channels is dropped.)
+					_ => samples.truncate(before),
+				}
+			}
+		}
+		let mut packet = Vec::with_capacity(960 * crate::opus::PORT_CHANNELS);
+		let got = decoder.decode(Some(&frame.data), &mut packet);
+		if got != crate::opus::Decoded::Nothing {
+			if layout != crate::opus::Decoded::Nothing && layout != got {
+				samples.clear();
+			}
+			samples.extend_from_slice(&packet);
+			layout = got;
+		}
+		match layout {
+			crate::opus::Decoded::Port => {
+				terminal.send(protocol::audio_multi(crate::opus::PORT_CHANNELS as u8, &samples));
+			}
+			crate::opus::Decoded::Stereo => {
+				terminal.send(protocol::audio(&samples));
+			}
+			crate::opus::Decoded::Nothing => {}
+		}
+		true
 	}
 }
 
@@ -557,6 +637,9 @@ impl MediaSink for TermSink {
 
 	fn audio(&mut self, frame: AudioFrame) {
 		let Some(terminal) = self.terminal() else { return };
+		if frame.payload_type == 97 && self.surround_audio(&terminal, &frame) {
+			return;
+		}
 		if frame.payload_type == 97 {
 			// Opus: decoded here, the title only plays PCM.
 			if self.opus.is_none() && !self.opus_failed {
@@ -663,6 +746,7 @@ fn session_change(ch: &SettingChange) -> bool {
 			| SettingChange::ScreenAdapt(_)
 			| SettingChange::Adaptive(_)
 			| SettingChange::AudioQuality(_)
+			| SettingChange::Surround(_)
 	)
 }
 
@@ -677,6 +761,7 @@ fn apply_session(s: &mut Settings, ch: &SettingChange) {
 		SettingChange::ScreenAdapt(v) => s.screen_adapt = *v,
 		SettingChange::Adaptive(v) => s.adaptive = *v,
 		SettingChange::AudioQuality(v) => s.audio_quality = *v,
+		SettingChange::Surround(v) => s.surround = *v,
 		_ => {}
 	}
 }
@@ -1126,7 +1211,7 @@ struct Brain {
 	/// The fit mode the title was told last (None: not yet, or a new title).
 	fit_sent: Option<pulsar_console_ui::FitMode>,
 	/// Frame pacing as the title was told last.
-	pacing_sent: Option<bool>,
+	pacing_sent: Option<pulsar_console_ui::PacingMode>,
 	/// FSR (on, sharpness) as the title was told last.
 	fsr_sent: Option<(bool, u8)>,
 	/// The scan-out buffers' height the title was told last.
@@ -1379,6 +1464,7 @@ impl Brain {
 		params.fps = match s.fps {
 			FpsPref::F30 => 30,
 			FpsPref::F60 => 60,
+			FpsPref::F90 => 90,
 			FpsPref::F120 => 120,
 			FpsPref::Auto => {
 				if screen_120 {
@@ -1396,6 +1482,7 @@ impl Brain {
 			pulsar_console_ui::AudioPref::Standard => AudioQuality::Standard,
 			pulsar_console_ui::AudioPref::High => AudioQuality::High,
 		};
+		params.audio_layout = self.audio_layout(s);
 		params.hdr10 = s.hdr;
 		self.hdr_live = s.hdr;
 		if self.h264_hosts.contains(&target.id) {
@@ -1426,8 +1513,9 @@ impl Brain {
 		params.fec = s.quality != pulsar_console_ui::QualityPref::Speed;
 		let config = self.client_config();
 		let shared = Arc::new(Shared::default());
-		// The HDR flag the sink reads (a restream changes it).
+		// The HDR flag and the sound's channels the sink reads (a restream changes them).
 		shared.hdr.store(params.hdr10, Ordering::Relaxed);
+		shared.audio_channels.store(if params.audio { params.audio_layout as u8 } else { 2 }, Ordering::Relaxed);
 		let sink = TermSink {
 			attempt,
 			pane: 0,
@@ -1439,6 +1527,8 @@ impl Brain {
 			tx: self.tx.clone(),
 			opus: None,
 			opus_failed: false,
+			surround: None,
+			surround_failed: false,
 			hevc_fix: Default::default(),
 			dump: None,
 			dir: self.opts.dir.clone(),
@@ -1527,6 +1617,7 @@ impl Brain {
 		match self.settings.fps {
 			FpsPref::F30 => 30,
 			FpsPref::F60 => 60,
+			FpsPref::F90 => 90,
 			FpsPref::F120 => 120,
 			FpsPref::Auto => {
 				if screen_120 {
@@ -1604,6 +1695,8 @@ impl Brain {
 			tx: self.tx.clone(),
 			opus: None,
 			opus_failed: false,
+			surround: None,
+			surround_failed: false,
 			hevc_fix: Default::default(),
 			dump: None,
 			dir: self.opts.dir.clone(),
@@ -1944,6 +2037,7 @@ impl Brain {
 		let fps = match s.fps {
 			FpsPref::F30 => 30,
 			FpsPref::F60 => 60,
+			FpsPref::F90 => 90,
 			FpsPref::F120 => 120,
 			FpsPref::Auto => if screen_120 { 120 } else { 60 },
 		};
@@ -1976,8 +2070,22 @@ impl Brain {
 				pulsar_console_ui::AudioPref::Standard => AudioQuality::Standard,
 				pulsar_console_ui::AudioPref::High => AudioQuality::High,
 			},
+			// A split screen's other screens have no sound.
+			audio_layout: if split { ChannelLayout::Stereo } else { self.audio_layout(s) },
 			adaptive: s.adaptive,
 			adapt,
+		}
+	}
+
+	/// Settings › Surround sound, when the title's port takes 8 channels (HELLO caps bit 4) and sound is on.
+	fn audio_layout(&self, s: &Settings) -> ChannelLayout {
+		if !s.audio || !self.hello.is_some_and(|h| h.caps & protocol::caps::AUDIO_8CH != 0) {
+			return ChannelLayout::Stereo;
+		}
+		match s.surround {
+			pulsar_console_ui::SurroundPref::Off => ChannelLayout::Stereo,
+			pulsar_console_ui::SurroundPref::S51 => ChannelLayout::Surround51,
+			pulsar_console_ui::SurroundPref::S71 => ChannelLayout::Surround71,
 		}
 	}
 
@@ -2431,6 +2539,7 @@ impl Brain {
 					SettingChange::Ladder(v) => s.ladder = v,
 					SettingChange::Probe(v) => s.probe = v,
 					SettingChange::AudioQuality(v) => s.audio_quality = v,
+					SettingChange::Surround(v) => s.surround = v,
 					SettingChange::NetMode(v) => {
 						s.net_mode = v;
 						self.host.set_network(s.net_mode, s.local_port, s.port_mapping);
@@ -2654,6 +2763,7 @@ impl Brain {
 					self.hdr_live = r.hdr10;
 					if let Conn::Live { shared, .. } = &self.conn {
 						shared.hdr.store(r.hdr10, Ordering::Relaxed);
+						shared.audio_channels.store(r.audio_layout as u8, Ordering::Relaxed);
 					}
 					client.restream(r);
 				}
@@ -3364,7 +3474,7 @@ impl Brain {
 		}
 		if self.terminal.is_some() && self.pacing_sent != Some(self.settings.frame_pacing) {
 			self.pacing_sent = Some(self.settings.frame_pacing);
-			self.send(protocol::message(kind::PACING, &[self.settings.frame_pacing as u8]));
+			self.send(protocol::message(kind::PACING, &[self.settings.frame_pacing.wire()]));
 		}
 		let fsr = (self.settings.upscale, self.settings.sharpness);
 		if self.terminal.is_some() && self.fsr_sent != Some(fsr) {
@@ -3699,6 +3809,22 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn pacing_surround_and_90_fps_are_kept() {
+		use pulsar_console_ui::{PacingMode, SurroundPref};
+		let mut s = Settings::default();
+		s.frame_pacing = PacingMode::PacedVrr;
+		s.surround = SurroundPref::S71;
+		s.fps = FpsPref::F90;
+		let back = settings_from(&settings_json(&s), Settings::default());
+		assert_eq!((back.frame_pacing, back.surround, back.fps), (PacingMode::PacedVrr, SurroundPref::S71, FpsPref::F90));
+		// An older version's on / off.
+		let old = settings_from(&serde_json::json!({ "frame_pacing": true }), Settings::default());
+		assert_eq!(old.frame_pacing, PacingMode::Paced);
+		let old = settings_from(&serde_json::json!({ "frame_pacing": false }), Settings::default());
+		assert_eq!(old.frame_pacing, PacingMode::Off);
+	}
 
 	#[test]
 	fn the_screen_follows_the_stream_resolution() {

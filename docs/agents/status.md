@@ -23,6 +23,11 @@ Public summary. The detailed work log (with test machines and addresses) is kept
 
 See the README's "Known limitations".
 
+## 2026-12-02: wake from rest mode (untested on the console)
+
+`ps5/host/src/wake.rs`: automatic Remote Play registration at payload start (`wake.json`), sent to trusted clients
+as `DataMsg::WakeInfo` through `HostExtras::wake_info`. Flow and what is unverified: [docs/spec/wake.md](../spec/wake.md).
+
 ## 2026-11-29: remote keys in the app's menus, Allow / Deny countdown
 
 - The virtual keyboard the host makes for a remote client does not reach the Pulsar app (measured: the app's
@@ -32,6 +37,26 @@ See the README's "Known limitations".
   Verified on the console: arrows and Esc from a test client answered an Allow / Deny prompt.
 - The app opens keyboards and mice for every signed-in user, not only its own (`app/src/kbm.c`).
 - Allow / Deny denies itself after 30 s, with the countdown on Deny ("Deny (30)"), as in the desktop app.
+
+## 2026-12-01/02: controller features, HDR host, players, surround and VRR client
+
+- `ds5` advertised by the PS5 host: a DualSense client drives the virtual pad as a DualSense (touchpad, motion,
+  mute = 0x00200000 found on 13.60) and gets rumble / triggers / light bar back (`Ds5Output`); the mute light
+  follows the host's own count of mute presses (the console reports no mic state).
+- HD haptics (`ps5/host/src/haptics.rs`): the console's haptics channel (`Capture::start_haptic`) as `Ds5Media`
+  slots to a DualSense client, as two-motor rumble to any other pad. Verified on 13.60: channel opens, packets,
+  a test buzz plays on the client's pad (`/data/pulsar-ps5/haptic-test`). Needed: "rumble, not haptics" only while
+  the classic motors run (`to_ds5_set_state`). Not yet felt in a game.
+- HDR10 from the PS5 host: `ten_bit` when the client asks; verified with `testclient --hdr`: HEVC Main 10,
+  yuv420p10le, bt2020nc/bt2020/smpte2084, picture intact.
+- Players: sessions that watch the shared stream play on devices of their own (engine `InputSink::players`,
+  `handle_from` / `feedback_for` / `release_player`; `ps5/host/src/input.rs` per player). Verified with two
+  testclients: the second one's pad opened as player 1 on a console slot with no user ("the console asks").
+- Client (app): 5.1 / 7.1 surround (multistream Opus, 8-channel port, HELLO caps bit 16 seen on 13.60), frame
+  pacing Off / Paced / Paced + VRR, 90 fps. Built and installed; not exercised with a surround host or a VRR TV.
+- Not possible so far: controller speaker (`OpenPadSpk` answers 0x81950001 to every config tried), battery state
+  (no field anywhere in the state block).
+- Open: wake from rest (DDP WAKEUP needs a Remote Play regist key; plan in the private notes).
 
 ## 2026-12-01: online and offline installers
 

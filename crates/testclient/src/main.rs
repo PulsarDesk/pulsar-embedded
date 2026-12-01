@@ -43,6 +43,7 @@ OPTIONS:
                          L16; only from hosts that advertise audio_raw, else Opus high)
     --no-fec             Do not ask for parity
     --no-rfi             Recover losses with keyframes only
+    --hdr                Ask for HDR10 (HEVC Main 10) when the host offers it
     --seconds <n>        How long to record (default 10)
     --out <dir>          Where to write (default: ./testclient-out)
     --input <script>     Input script to play (see below)
@@ -98,6 +99,8 @@ struct Args {
 	audio_quality: AudioQuality,
 	fec: bool,
 	rfi: bool,
+	/// Ask for HDR10 (HEVC Main 10) when the host offers it.
+	hdr: bool,
 	seconds: u64,
 	out: PathBuf,
 	input: Option<PathBuf>,
@@ -134,6 +137,7 @@ fn parse_args() -> Result<Args, String> {
 		audio_quality: AudioQuality::Standard,
 		fec: true,
 		rfi: true,
+		hdr: false,
 		seconds: 10,
 		out: PathBuf::from("testclient-out"),
 		input: None,
@@ -191,6 +195,7 @@ fn parse_args() -> Result<Args, String> {
 			}
 			"--no-fec" => a.fec = false,
 			"--no-rfi" => a.rfi = false,
+			"--hdr" => a.hdr = true,
 			"--seconds" => a.seconds = num("--seconds", val("--seconds")?)?,
 			"--out" => a.out = val("--out")?.into(),
 			"--input" => a.input = Some(val("--input")?.into()),
@@ -438,6 +443,9 @@ fn record(media: MediaQueue, out: PathBuf, codec: Codec, seconds: u64) -> std::i
 						println!("fs {path}/{}{} {}", e.name, if e.dir { "/" } else { "" }, e.size);
 					}
 				}
+				ClientEvent::Data(pulsar_client_engine::pulsar_core::service::DataMsg::WakeInfo { mac, credential, port }) => {
+					println!("wake: mac {mac}, credential {credential}, port {port}");
+				}
 				ClientEvent::Ended(reason) => r.ended = Some(reason),
 				_ => {}
 			}
@@ -542,6 +550,7 @@ async fn main() {
 	params.audio_quality = args.audio_quality;
 	params.fec = args.fec;
 	params.rfi = args.rfi;
+	params.hdr10 = args.hdr;
 	params.list_games = args.games;
 	params.launch = args.launch.clone();
 

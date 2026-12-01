@@ -359,12 +359,18 @@ impl Device {
 	/// The device's info block. The layout is from a disassembly only and the call was never run by the reference
 	/// projects, so the kernel gets far more room than the 0xA8 bytes it should fill.
 	pub(crate) fn read_info(&self) -> Result<[u8; BLOCK_LEN]> {
+		self.read_info_of(self.handle)
+	}
+
+	/// The info block of any device by its handle (handles are system-wide, spec 3.5), asked through this device's
+	/// descriptor: for diagnostics that compare a real controller with ours.
+	pub(crate) fn read_info_of(&self, handle: u32) -> Result<[u8; BLOCK_LEN]> {
 		self.live()?;
 		let mut room = [0u64; 0x400 / 8];
 		let mut request = InfoRequest {
 			zero: 0,
 			_pad: [0; 3],
-			handle: self.handle,
+			handle,
 			_pad2: 0,
 			info: room.as_mut_ptr() as u64,
 		};

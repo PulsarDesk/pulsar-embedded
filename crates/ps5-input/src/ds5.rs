@@ -57,8 +57,8 @@ fn touch_at(report: &[u8; REPORT_LEN], at: usize) -> Option<Touch> {
 
 /// Reads a DualSense input report into a [`PadState`]: buttons, sticks, triggers, both touch points and motion.
 ///
-/// Motion uses the pad's nominal scales, not its own calibration, so a small constant gyro offset can remain. The
-/// mute button has no known place on the console's virtual pad and is dropped; orientation stays at rest.
+/// Motion uses the pad's nominal scales, not its own calibration, so a small constant gyro offset can remain.
+/// Orientation stays at rest.
 pub fn pad_state_from_report(report: &[u8; REPORT_LEN]) -> PadState {
 	let mut pressed = hat_to_dpad(report[HAT] & 0x0F);
 	let table: [(usize, u8, u32); 15] = [
@@ -76,7 +76,7 @@ pub fn pad_state_from_report(report: &[u8; REPORT_LEN]) -> PadState {
 		(BUTTONS_B, 0x80, buttons::R3),
 		(BUTTONS_C, 0x01, buttons::PS),
 		(BUTTONS_C, 0x02, buttons::TOUCHPAD),
-		(BUTTONS_C, 0x04, 0), // mute
+		(BUTTONS_C, 0x04, buttons::MUTE),
 	];
 	for (byte, mask, bit) in table {
 		if report[byte] & mask != 0 {
@@ -175,10 +175,10 @@ mod tests {
 			report[HAT] = hat;
 			assert_eq!(pad_state_from_report(&report).buttons, bits, "hat {hat}");
 		}
-		// The mute button goes nowhere.
+		// The mute button toggles the console's mic mute.
 		let mut report = idle();
 		report[BUTTONS_C] = 0x04;
-		assert_eq!(pad_state_from_report(&report).buttons, 0);
+		assert_eq!(pad_state_from_report(&report).buttons, buttons::MUTE);
 	}
 
 	#[test]

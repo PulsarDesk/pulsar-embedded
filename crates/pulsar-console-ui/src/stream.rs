@@ -111,7 +111,7 @@ const HOME: [MRow; 8] = [
 	MRow::SettingsPage,
 ];
 /// The settings page behind the first page's Settings button.
-const SETTINGS: [MRow; 24] = [
+const SETTINGS: [MRow; 25] = [
 	MRow::Monitor,
 	MRow::Resolution,
 	MRow::Fps,
@@ -128,6 +128,7 @@ const SETTINGS: [MRow; 24] = [
 	MRow::Opt(crate::settings::Row::Adaptive),
 	MRow::Audio,
 	MRow::Opt(crate::settings::Row::AudioQuality),
+	MRow::Opt(crate::settings::Row::Surround),
 	MRow::TouchMouse,
 	MRow::Opt(crate::settings::Row::MouseSpeed),
 	MRow::Opt(crate::settings::Row::PadEmulation),
@@ -141,7 +142,7 @@ const SETTINGS: [MRow; 24] = [
 /// Settings rows whose change needs the stream to start again (when the menu closes).
 fn restarts(row: crate::settings::Row) -> bool {
 	use crate::settings::Row;
-	matches!(row, Row::Adaptive | Row::AudioQuality | Row::PadEmulation | Row::ScreenAdapt)
+	matches!(row, Row::Adaptive | Row::AudioQuality | Row::Surround | Row::PadEmulation | Row::ScreenAdapt)
 }
 /// `StreamUi::tab`: the first page, the settings page, the games page.
 const PAGE_HOME: usize = 0;

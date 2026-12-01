@@ -66,9 +66,14 @@ Two parts that share one program:
 
 **As a host (playing the PS5 from elsewhere):**
 
-- The console's hardware encoder (HEVC / H.264, up to 60 fps), game sound, virtual DualSense / keyboard / mouse.
+- The console's hardware encoder (HEVC / H.264, up to 60 fps), HDR10 (HEVC Main 10) to clients that show HDR,
+  game sound, virtual DualSense / keyboard / mouse.
+- A DualSense on the client gets the console's HD haptics (the voice-coil feel of PS5 games), adaptive triggers,
+  rumble, light bar, the headset jack and the mute button; any other controller gets the haptics as rumble.
 - One-time password, fixed password, Allow / Deny, pairing, unattended access, two-factor codes.
-- Several devices can watch the same stream; the first one plays.
+- Several devices share one stream (one encode). Each of them plays with controllers, keyboard and mouse of its
+  own: the first is player 1, the others are asked "Who's using this controller?" by the console (up to 4
+  controllers in all, the console's limit).
 
 ## 📥 Install
 
@@ -101,6 +106,9 @@ installed, both only ask the title loader to register it again.
 
 **Host only:** send `host.elf` from the release to the ELF loader (port 9021) with any payload sender. A
 notification shows the console's 9-digit ID and a one-time password; type both into Pulsar on the other device.
+The host registers with the console's own Remote Play once (`/data/pulsar-ps5/wake.json`) so that trusted
+clients can wake the console from rest mode; turn on Settings › System › Power Saving › Features Available in Rest
+Mode › Enable Turning On PS5 from Network ([spec](docs/spec/wake.md)).
 
 **Updates:** the app checks this repository's GitHub releases and offers new versions (About › Version). Every
 release file is signed; the console verifies the signature before it installs anything and refuses unsigned or
@@ -114,8 +122,8 @@ Settings, keys and logs live in `/data/pulsar-ps5/` on the console (`config.json
 - **PS5 as a host: at most 60 fps.** That is the console's encoder; lifting it would mean changing the system
   software, which this project does not do.
 - With the TV at 120 Hz the console refuses captures above 1080p, so the PS5 host streams 1080p then.
-- No HDR from the PS5 host (HDR streams from PCs to the PS5 work).
-- A second device connected to the PS5 host only watches; it cannot be player 2 yet.
+- The controller speaker is not streamed from the PS5 host (the console does not open that capture channel), and
+  every virtual controller shows as charging (the console has no battery field for it).
 - The keyboard's **Windows key** opens the PS5 control center (its Home button leads to the home screen); no key
   opens the home screen directly.
 - The PS5's own screens and browser ignore the mouse (the system only takes the controller there).

@@ -127,7 +127,13 @@ impl PadOutput {
 		const LED_COLOR: u8 = 0x04;
 
 		let mut block = [0u8; DS5_SET_STATE_LEN];
-		block[0] = RUMBLE_EMULATION | RUMBLE_NOT_HAPTICS | RIGHT_TRIGGER | LEFT_TRIGGER;
+		// The motor values always (0 stops them); "rumble, not haptics" only while they run: it makes a DualSense
+		// ignore its HD haptics stream, and the console's haptics go to the client's pad that way (haptics.rs in
+		// the host).
+		block[0] = RUMBLE_EMULATION | RIGHT_TRIGGER | LEFT_TRIGGER;
+		if self.rumbling() {
+			block[0] |= RUMBLE_NOT_HAPTICS;
+		}
 		block[1] = LED_COLOR;
 		block[2] = self.motor_small;
 		block[3] = self.motor_large;
@@ -242,6 +248,8 @@ mod tests {
 		assert_eq!(block.len(), 63);
 		assert_eq!(block[0], 0x0F);
 		assert_eq!(block[1], 0x04);
+		// Motors still: their values (0) go, but not "rumble, not haptics" — the pad keeps playing HD haptics.
+		assert_eq!(PadOutput::IDLE.to_ds5_set_state()[0], 0x0D);
 		assert_eq!(
 			(block[2], block[3]),
 			(80, 200),
