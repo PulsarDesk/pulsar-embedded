@@ -40,8 +40,11 @@ See the README's "Known limitations".
   release's `pulsar-ps5-v<version>.zip` is built in (`PULSAR_APP_ZIP`, `ps5/installer/build.rs`) and installed with
   `pulsar_release::install_archive` (no network, no TLS; `pulsar-release`'s `net` feature off). ~6.7 MB.
 - The ShadowMountPlus scan is a hand-written HTTP/1.1 POST on the loopback (no ureq in the installer).
-- Verified on 13.60: the offline build runs, finds the app installed and the scan answers `Ok`. A first install
-  from it on a console without the app has not been run (unit test only).
+- Verified on 13.60: a first install with the offline installer into an empty `/data/homebrew/PPSA78572`, then the
+  app launches and connects to its own host. v0.5.0 wrote the files 0666 and the console refused the launch
+  (`launch_sony_error_0x80aa001a`); every installed file is now 0755 (also the in-app updater, same code).
+- Testing trap: moving a registered app folder away breaks its nullfs mount, and ShadowMountPlus's scan does not
+  remount an already-registered title; re-register it (ps5upload `games_register`) before launching.
 
 ## 2026-11-29: pulsar-app.elf (install from one payload)
 

@@ -313,9 +313,23 @@ fn place(ready: &[(PathBuf, PathBuf)], staging: &Path) -> Result<(), String> {
 		// Same file system (the app folder and the state directory are both under /data): a rename; else a copy.
 		let next = dest.with_extension("pulsar-new");
 		std::fs::copy(tmp, &next).map_err(|e| format!("{}: {e}", next.display()))?;
+		executable(&next)?;
 		std::fs::rename(&next, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
 	}
 	let _ = std::fs::remove_dir_all(staging);
+	Ok(())
+}
+
+/// Every app file gets 0755: the console refuses to launch a title whose `eboot.bin` is not executable
+/// (`launch_sony_error_0x80aa001a`, measured on 13.60), and a plain write leaves 0666.
+fn executable(path: &Path) -> Result<(), String> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", path.display()))?;
+	}
+	#[cfg(not(unix))]
+	let _ = path;
 	Ok(())
 }
 
@@ -415,6 +429,12 @@ mod tests {
 		assert_eq!(std::fs::read(app.join("eboot.bin")).unwrap(), b"boot");
 		assert_eq!(std::fs::read(app.join("payloads/host.elf")).unwrap(), b"elf");
 		assert!(!state.join("install-staging").exists());
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = std::fs::metadata(app.join("eboot.bin")).unwrap().permissions().mode() & 0o777;
+			assert_eq!(mode, 0o755, "the console launches only an executable eboot.bin");
+		}
 
 		let no_app = app_zip(&[("PPSA78572/payloads/host.elf", b"elf")]);
 		assert!(install_archive(&no_app, &root.join("app2"), &state, &mut |_| {}).is_err());
