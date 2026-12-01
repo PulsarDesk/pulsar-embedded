@@ -811,6 +811,10 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let reason = {
 		let handlers = DataHandlers {
 			outbound: Some(out_rx),
+			game_art: Box::new({
+				let games = host.games.clone();
+				move |id: &str| games.as_ref().map(|g| g.art(id)).unwrap_or_default()
+			}),
 			stream_caps: Box::new({
 				let host = host.clone();
 				move || stream_caps(&host)
@@ -885,9 +889,19 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 				}
 			}
 		};
-		let games = host.games.clone();
 		let launcher = host.games.clone();
-		let list_games = move || games.as_ref().map(|g| g.list()).unwrap_or_default();
+		// A client asking for the game list has not streamed yet: tell it who this host is (name and
+		// picture) right away, so its launcher shows the host's picture before any stream.
+		let list_games = {
+			let (host, ctx) = (host.clone(), ctx.clone());
+			move || {
+				ctx.say(DataMsg::PeerName(host.name.clone()));
+				if let Some(picture) = &host.avatar {
+					ctx.say(DataMsg::Avatar(picture.clone()));
+				}
+				host.games.as_ref().map(|g| g.list()).unwrap_or_default()
+			}
+		};
 		let on_launch = move |id: String| {
 			if let Some(g) = &launcher {
 				g.launch(&id);

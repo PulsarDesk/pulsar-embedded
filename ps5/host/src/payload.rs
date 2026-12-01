@@ -123,27 +123,86 @@ struct Status {
 	blocked: bool,
 }
 
+/// The id and kind of the list's first card: the console's home screen, streamed whole (the desktop app's
+/// "desktop" card; a client shows the kind as "Home screen").
+const HOME_ID: &str = "desktop";
+const HOME_KIND: &str = "console-home";
+/// The card before it while a game is in front: that game, continued as it is (launching it does nothing).
+const CONTINUE_ID: &str = "continue";
+const CONTINUE_KIND: &str = "console-continue";
+/// The kind of the game in front's own card.
+const RUNNING_KIND: &str = "game-running";
+
+/// The game in front (not this app), with its list title.
+fn front_game(cards: &[(String, String, String)]) -> Option<(String, String, String)> {
+	let front = crate::games::launch::front_title().filter(|t| t != crate::games::OWN_TITLE && !t.starts_with("NPXS"))?;
+	cards.iter().find(|c| c.0 == front).cloned()
+}
+
 /// The installed games for a client's game list; a launch runs on its own thread (closing what is in front and
 /// waiting for it takes seconds).
-#[derive(Default)]
 struct Ps5Games {
 	library: crate::games::Library,
+	/// The console user's picture (JPEG): the home card's picture when no game is in front.
+	avatar: Option<Vec<u8>>,
 }
 
 impl pulsar_host_engine::GameLibrary for Ps5Games {
 	fn list(&self) -> Vec<pulsar_client_engine::pulsar_core::GameInfo> {
+		use pulsar_client_engine::pulsar_core::GameInfo;
 		let cards = self.library.cards();
 		log!("games: {} listed for a client", cards.len());
-		cards
-			.into_iter()
-			.map(|(id, title, image)| pulsar_client_engine::pulsar_core::GameInfo { id, title, kind: String::from("game"), image })
+		let front = front_game(&cards);
+		let running = front.as_ref().map(|f| f.0.clone());
+		let cont = front.map(|(_, title, image)| GameInfo { id: CONTINUE_ID.into(), title, kind: CONTINUE_KIND.into(), image });
+		let home = GameInfo { id: HOME_ID.into(), title: "Home screen".into(), kind: HOME_KIND.into(), image: String::new() };
+		// The game in front keeps its own card too, marked as running.
+		let kind = |id: &str| if running.as_deref() == Some(id) { RUNNING_KIND } else { "game" };
+		cont.into_iter()
+			.chain(std::iter::once(home))
+			.chain(cards.into_iter().map(|(id, title, image)| GameInfo { kind: kind(&id).into(), id, title, image }))
 			.collect()
+	}
+
+	fn art(&self, id: &str) -> String {
+		let t = std::time::Instant::now();
+		// The home card: the art of the game in front (what the home screen shows behind it), else the user's picture.
+		if id == HOME_ID {
+			let front = crate::games::launch::front_title().filter(|t| t != crate::games::OWN_TITLE);
+			let art = front.as_deref().map(|t| self.library.art(t)).filter(|a| !a.is_empty());
+			let art = art.or_else(|| self.avatar.as_deref().map(crate::games::jpeg_data_url)).unwrap_or_default();
+			log!("games: home art (front {front:?}): {} bytes in {} ms", art.len(), t.elapsed().as_millis());
+			return art;
+		}
+		if id == CONTINUE_ID {
+			let front = crate::games::launch::front_title().filter(|t| t != crate::games::OWN_TITLE);
+			let art = front.as_deref().map(|t| self.library.art(t)).unwrap_or_default();
+			log!("games: continue art (front {front:?}): {} bytes", art.len());
+			return art;
+		}
+		let art = self.library.art(id);
+		log!("games: art for {id}: {} bytes in {} ms", art.len(), t.elapsed().as_millis());
+		art
 	}
 
 	fn launch(&self, id: &str) {
 		let id = id.to_string();
-		log!("games: a client starts {id}");
-		std::thread::spawn(move || crate::games::launch::launch(&id));
+		match id.as_str() {
+			// Stream what is in front as it is.
+			CONTINUE_ID | "" => {}
+			HOME_ID => {
+				log!("games: a client goes to the home screen");
+				std::thread::spawn(crate::input::go_home);
+			}
+			// A game already in front is continued, not started again (a start closes what is in front first).
+			_ if crate::games::launch::front_title().as_deref() == Some(id.as_str()) => {
+				log!("games: {id} is already in front: continued");
+			}
+			_ => {
+				log!("games: a client starts {id}");
+				std::thread::spawn(move || crate::games::launch::launch(&id));
+			}
+		}
 	}
 }
 
@@ -359,7 +418,7 @@ impl HostManager {
 		let extras = HostExtras {
 			approver: Some(approver),
 			files: Some(files),
-			games: Some(Arc::new(Ps5Games::default())),
+			games: Some(Arc::new(Ps5Games { library: crate::games::Library::new(), avatar: avatar.clone() })),
 			avatar,
 			..HostExtras::default()
 		};

@@ -2,7 +2,6 @@
 //! keyboard and one mouse, all for the user in front. What games send to a pad goes back as feedback.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ps5_input::from_pulsar::{self, Action, Mapper};
@@ -59,10 +58,40 @@ pub struct Ps5Input {
 	/// The system bus, to seat each new pad in the user in front at once: an unseated pad makes the console ask
 	/// "Who's using this controller?" (and a PS press from it opens that question). Loaded once, on a thread of its
 	/// own (its init has no time limit, see `Mbus::init`).
-	mbus: Arc<std::sync::OnceLock<ps5_input::Mbus>>,
+	mbus: &'static std::sync::OnceLock<ps5_input::Mbus>,
 	/// Events from the client since the last log line: pad, keys, mouse, other.
 	counts: [u32; 4],
 	counted_at: Instant,
+}
+
+/// The system bus, shared by every input sink and [`go_home`]; loaded once (see `Ps5Input::new`).
+static MBUS: std::sync::OnceLock<ps5_input::Mbus> = std::sync::OnceLock::new();
+
+/// Bring the console's home screen to the front: a long PS press (1.5 s) from a pad of its own, seated in the user
+/// in front so the console does not ask who uses it, removed afterwards. Whatever was in front stays open behind
+/// the home screen. Blocks for about two seconds.
+pub fn go_home() {
+	let seated = match (MBUS.get(), ps5_input::user::foreground().ok().flatten()) {
+		(Some(mbus), Some(user)) => VirtualPad::open_seated(user, mbus).ok(),
+		_ => None,
+	};
+	let is_seated = seated.is_some();
+	let pad = seated.map(Ok).unwrap_or_else(|| VirtualPad::open(PadUser::Foreground));
+	let mut pad = match pad {
+		Ok(p) => p,
+		Err(e) => {
+			log!("input: home: no pad ({e})");
+			return;
+		}
+	};
+	std::thread::sleep(Duration::from_millis(100));
+	let mut held = ps5_input::PadState::NEUTRAL;
+	held.buttons = ps5_input::pad::buttons::PS;
+	let pressed = pad.set_state(&held);
+	std::thread::sleep(Duration::from_millis(1500));
+	let _ = pad.neutral();
+	std::thread::sleep(Duration::from_millis(200));
+	log!("input: home: long PS press from a {} pad: {:?}", if is_seated { "seated" } else { "new" }, pressed.err());
 }
 
 /// Linux key codes of the left and right Windows / Meta keys.
@@ -77,9 +106,8 @@ impl Ps5Input {
 			Ok(_) => {}
 			Err(e) => log!("input: leftover cleanup: {e}"),
 		}
-		let mbus = Arc::new(std::sync::OnceLock::new());
-		{
-			let mbus = mbus.clone();
+		let mbus = &MBUS;
+		if mbus.get().is_none() {
 			std::thread::spawn(move || {
 				for _ in 0..10 {
 					// SAFETY: once, on this thread of its own (a hang costs seating, not the stream).

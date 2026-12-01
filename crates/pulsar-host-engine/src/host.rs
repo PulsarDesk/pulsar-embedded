@@ -74,6 +74,11 @@ pub(crate) struct Watcher {
 /// The host's games for a client's game list (`ListGames`) and its `Launch`.
 pub trait GameLibrary: Send + Sync {
 	fn list(&self) -> Vec<pulsar_core::GameInfo>;
+	/// One game's large art for the client's launcher (the `GameArt` reply): a `data:` URL that fits in one
+	/// datagram, or empty when there is none.
+	fn art(&self, _id: &str) -> String {
+		String::new()
+	}
 	/// Start the game with this id (a running one is closed first, as the platform needs).
 	fn launch(&self, id: &str);
 }

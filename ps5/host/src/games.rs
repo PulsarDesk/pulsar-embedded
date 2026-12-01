@@ -4,7 +4,9 @@
 //! `param.json` for a PS5 title, `param.sfo` for a PS4 one, and `icon0.png`), kept when the title's app folder
 //! exists in `/user/app` or on an extended storage drive. System apps (`NPXS…`) and Pulsar itself are left out.
 //! A card's picture is the icon made small (a JPEG of [`THUMB`] px) because the whole list travels as one
-//! datagram; icons stop once [`IMAGE_BUDGET`] is used.
+//! datagram; icons stop once [`IMAGE_BUDGET`] is used. The large art (`pic0.png`, the background the home
+//! screen shows behind a selected game) goes one game per message ([`Library::art`]), made small enough for one
+//! datagram ([`ART_W`] x [`ART_H`], at most [`ART_MAX`] bytes of JPEG).
 //!
 //! Starting a game closes the application in front first (the system refuses a second one, 0x80940010), waits
 //! for it to go and for the system to settle, then asks the system service to launch the title.
@@ -17,6 +19,11 @@ use std::sync::Mutex;
 pub const THUMB: u32 = 80;
 /// Bytes of pictures (base64 included) one list may carry.
 pub const IMAGE_BUDGET: usize = 52 * 1024;
+/// Large art: this many pixels (16:9, the source is cropped to it around the centre).
+pub const ART_W: usize = 640;
+pub const ART_H: usize = 360;
+/// Large art: at most this many bytes of JPEG (base64 and the message around it must stay in one datagram).
+pub const ART_MAX: usize = 36 * 1024;
 /// This app's own title id (never offered as a game).
 pub const OWN_TITLE: &str = "PPSA78572";
 
@@ -193,6 +200,93 @@ pub fn thumbnail(png_path: &Path) -> Option<String> {
 	Some(format!("data:image/jpeg;base64,{}", base64(&jpeg)))
 }
 
+/// A game's large art (`pic0.png`, 3840x2160 for a PS5 title, 1920x1080 for a PS4 one) as a JPEG `data:` URL of
+/// [`ART_W`] x [`ART_H`] px, box-filtered row by row (the full picture is never held, except for an interlaced
+/// PNG), at the best quality that stays under [`ART_MAX`].
+pub fn art(png_path: &Path) -> Option<String> {
+	let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(png_path).ok()?));
+	decoder.set_transformations(png::Transformations::normalize_to_color8());
+	let mut reader = decoder.read_info().ok()?;
+	let (w, h, interlaced) = {
+		let i = reader.info();
+		(i.width as usize, i.height as usize, i.interlaced)
+	};
+	let channels = reader.output_color_type().0.samples();
+	if w < 16 || h < 9 {
+		return None;
+	}
+	// The centred 16:9 part of the picture.
+	let (cw, ch) = if w * 9 > h * 16 { (h * 16 / 9, h) } else { (w, w * 9 / 16) };
+	let (cx, cy) = ((w - cw) / 2, (h - ch) / 2);
+	let mut rgb = vec![0u8; ART_W * ART_H * 3];
+	let mut sum = vec![0u32; ART_W * 3];
+	let mut count = vec![0u32; ART_W];
+	let mut row_out = usize::MAX;
+	let flush = |ty: usize, sum: &mut [u32], count: &mut [u32], rgb: &mut [u8]| {
+		for tx in 0..ART_W {
+			let n = count[tx].max(1);
+			for c in 0..3 {
+				rgb[(ty * ART_W + tx) * 3 + c] = (sum[tx * 3 + c] / n) as u8;
+			}
+		}
+		sum.fill(0);
+		count.fill(0);
+	};
+	let mut feed = |y: usize, row: &[u8]| {
+		if y < cy || y >= cy + ch {
+			return;
+		}
+		let ty = (y - cy) * ART_H / ch;
+		if ty != row_out {
+			if row_out != usize::MAX {
+				flush(row_out, &mut sum, &mut count, &mut rgb);
+			}
+			row_out = ty;
+		}
+		for x in cx..cx + cw {
+			let Some(p) = row.get(x * channels..x * channels + channels) else { break };
+			let tx = (x - cx) * ART_W / cw;
+			let (r, g, b) = if channels >= 3 { (p[0], p[1], p[2]) } else { (p[0], p[0], p[0]) };
+			sum[tx * 3] += r as u32;
+			sum[tx * 3 + 1] += g as u32;
+			sum[tx * 3 + 2] += b as u32;
+			count[tx] += 1;
+		}
+	};
+	if interlaced {
+		let mut buf = vec![0; reader.output_buffer_size()?];
+		let info = reader.next_frame(&mut buf).ok()?;
+		for (y, row) in buf.chunks(info.line_size).take(h).enumerate() {
+			feed(y, row);
+		}
+	} else {
+		let mut y = 0;
+		while let Ok(Some(row)) = reader.next_row() {
+			feed(y, row.data());
+			y += 1;
+		}
+	}
+	if row_out == usize::MAX {
+		return None;
+	}
+	flush(row_out, &mut sum, &mut count, &mut rgb);
+	for quality in [80u8, 72, 64, 56, 48, 40] {
+		let mut jpeg = Vec::new();
+		jpeg_encoder::Encoder::new(&mut jpeg, quality)
+			.encode(&rgb, ART_W as u16, ART_H as u16, jpeg_encoder::ColorType::Rgb)
+			.ok()?;
+		if jpeg.len() <= ART_MAX {
+			return Some(format!("data:image/jpeg;base64,{}", base64(&jpeg)));
+		}
+	}
+	None
+}
+
+/// A JPEG as a `data:` URL.
+pub fn jpeg_data_url(jpeg: &[u8]) -> String {
+	format!("data:image/jpeg;base64,{}", base64(jpeg))
+}
+
 fn base64(b: &[u8]) -> String {
 	const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
@@ -209,9 +303,22 @@ fn base64(b: &[u8]) -> String {
 	out
 }
 
-/// The installed games as the client's cards: pictures while the budget lasts (made once, then kept).
+/// The installed games as the client's cards: pictures while the budget lasts (made once, then kept), and each
+/// game's large art (made once, then kept; a list starts making them in the background, so the client's
+/// requests that follow it mostly find them ready).
 pub struct Library {
 	thumbs: Mutex<HashMap<String, Option<String>>>,
+	arts: std::sync::Arc<Mutex<HashMap<String, String>>>,
+	warming: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The large art of the title `id` from `appmeta` (empty when it has none).
+fn art_for(appmeta: &Path, id: &str) -> String {
+	let path = appmeta.join(id).join("pic0.png");
+	let t = std::time::Instant::now();
+	let a = art(&path).unwrap_or_default();
+	log!("games: made art for {id}: {} bytes in {} ms (pic0.png {})", a.len(), t.elapsed().as_millis(), if path.is_file() { "found" } else { "missing" });
+	a
 }
 
 impl Default for Library {
@@ -222,12 +329,46 @@ impl Default for Library {
 
 impl Library {
 	pub fn new() -> Library {
-		Library { thumbs: Mutex::new(HashMap::new()) }
+		Library { thumbs: Mutex::new(HashMap::new()), arts: Default::default(), warming: Default::default() }
+	}
+
+	/// The large art of one listed game (empty for an unknown id or a game without one).
+	pub fn art(&self, id: &str) -> String {
+		// The id comes from the client: only a title id may become a path.
+		if !is_title_id(id) {
+			return String::new();
+		}
+		if let Some(a) = self.arts.lock().unwrap().get(id) {
+			return a.clone();
+		}
+		let a = art_for(Path::new(APPMETA), id);
+		self.arts.lock().unwrap().insert(id.to_string(), a.clone());
+		a
+	}
+
+	/// Make the large art of `ids` not made yet, on one background thread (one run at a time).
+	fn warm(&self, ids: Vec<String>) {
+		use std::sync::atomic::Ordering;
+		if self.warming.swap(true, Ordering::SeqCst) {
+			return;
+		}
+		let (arts, warming) = (self.arts.clone(), self.warming.clone());
+		std::thread::spawn(move || {
+			for id in ids {
+				if arts.lock().unwrap().contains_key(&id) {
+					continue;
+				}
+				let a = art_for(Path::new(APPMETA), &id);
+				arts.lock().unwrap().insert(id, a);
+			}
+			warming.store(false, Ordering::SeqCst);
+		});
 	}
 
 	pub fn cards(&self) -> Vec<(String, String, String)> {
 		let roots: Vec<&Path> = APP_ROOTS.iter().map(Path::new).collect();
 		let games = scan(Path::new(APPMETA), &roots);
+		self.warm(games.iter().map(|g| g.id.clone()).collect());
 		let mut used = 0;
 		let mut thumbs = self.thumbs.lock().unwrap();
 		games
@@ -372,6 +513,32 @@ pub mod launch {
 		None
 	}
 
+	/// The title id of the application in front (`PPSA01234`), or none: its app id matched against each
+	/// process's app info (`sceKernelGetAppInfo`: app id at 0, title id at 16).
+	pub fn front_title() -> Option<String> {
+		#[repr(C)]
+		struct AppInfo {
+			app_id: u32,
+			unknown1: u64,
+			title_id: [u8; 14],
+			unknown2: [u8; 0x3c],
+		}
+		extern "C" {
+			fn sceKernelGetAppInfo(pid: i32, info: *mut AppInfo) -> c_int;
+		}
+		let app = running_app()?;
+		for pid in 1..4096 {
+			let mut info: AppInfo = unsafe { std::mem::zeroed() };
+			if unsafe { sceKernelGetAppInfo(pid, &mut info) } != 0 || info.app_id != app {
+				continue;
+			}
+			let end = info.title_id.iter().position(|c| *c == 0).unwrap_or(info.title_id.len());
+			let id = String::from_utf8_lossy(&info.title_id[..end]).into_owned();
+			return super::is_title_id(&id).then_some(id);
+		}
+		None
+	}
+
 	fn kill(app: u32) -> bool {
 		for name in ["sceLncUtilKillApp", "sceSystemServiceKillApp"] {
 			let p = sym(name);
@@ -455,6 +622,14 @@ pub mod launch {
 	}
 }
 
+/// Off the console (tests, simulator): nothing is in front.
+#[cfg(not(target_os = "freebsd"))]
+pub mod launch {
+	pub fn front_title() -> Option<String> {
+		None
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -513,6 +688,45 @@ mod tests {
 		assert!(url.starts_with("data:image/jpeg;base64,"));
 		println!("thumbnail: {} bytes", url.len());
 		assert!(url.len() < 8 * 1024, "small enough for the list");
+	}
+
+	/// A 1920x1080 noisy PNG (worst case for JPEG) becomes 640x360 art within the size limit.
+	#[test]
+	fn art_fits_one_datagram() {
+		let dir = std::env::temp_dir().join(format!("pulsar-art-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("pic0.png");
+		let (w, h) = (1920u32, 1080u32);
+		let mut px = Vec::with_capacity((w * h * 3) as usize);
+		let mut seed = 0x1234_5678u32;
+		for i in 0..w * h {
+			seed ^= seed << 13;
+			seed ^= seed >> 17;
+			seed ^= seed << 5;
+			px.extend_from_slice(&[(i % w) as u8, (i / w) as u8, (seed & 0xff) as u8]);
+		}
+		let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), w, h);
+		enc.set_color(png::ColorType::Rgb);
+		enc.set_depth(png::BitDepth::Eight);
+		enc.write_header().unwrap().write_image_data(&px).unwrap();
+		let url = art(&path).expect("art");
+		std::fs::remove_dir_all(&dir).ok();
+		assert!(url.starts_with("data:image/jpeg;base64,"));
+		assert!(url.len() <= ART_MAX * 4 / 3 + 64, "{} bytes", url.len());
+	}
+
+	/// With a real picture: `PULSAR_PIC=/path/pic0.png cargo test -p pulsar-ps5-host -- --ignored art_of_a_real`.
+	#[test]
+	#[ignore]
+	fn art_of_a_real_picture() {
+		let path = std::env::var("PULSAR_PIC").expect("PULSAR_PIC");
+		let t = std::time::Instant::now();
+		let url = art(Path::new(&path)).expect("art");
+		println!("art: {} bytes in {:?}", url.len(), t.elapsed());
+		if let Ok(out) = std::env::var("PULSAR_ART_OUT") {
+			let b64 = url.trim_start_matches("data:image/jpeg;base64,");
+			std::fs::write(out, b64).unwrap();
+		}
 	}
 
 	#[test]
