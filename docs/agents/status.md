@@ -33,6 +33,16 @@ See the README's "Known limitations".
 - The app opens keyboards and mice for every signed-in user, not only its own (`app/src/kbm.c`).
 - Allow / Deny denies itself after 30 s, with the countdown on Deny ("Deny (30)"), as in the desktop app.
 
+## 2026-12-01: online and offline installers
+
+- `pulsar-app.elf` is now `pulsar-app-installer-online.elf` (unchanged: downloads the latest signed release).
+- New `pulsar-app-installer-offline.elf`: the same crate with `--no-default-features --features offline`; the
+  release's `pulsar-ps5-v<version>.zip` is built in (`PULSAR_APP_ZIP`, `ps5/installer/build.rs`) and installed with
+  `pulsar_release::install_archive` (no network, no TLS; `pulsar-release`'s `net` feature off). ~6.7 MB.
+- The ShadowMountPlus scan is a hand-written HTTP/1.1 POST on the loopback (no ureq in the installer).
+- Verified on 13.60: the offline build runs, finds the app installed and the scan answers `Ok`. A first install
+  from it on a console without the app has not been run (unit test only).
+
 ## 2026-11-29: pulsar-app.elf (install from one payload)
 
 - `ps5/release` (`pulsar-release`): the latest release (its own `releases/latest/download/update.json` + `.sig`,

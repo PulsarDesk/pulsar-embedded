@@ -4,6 +4,7 @@
 #   build-elf.sh <crate-dir> <out.elf> [extra C sources / objects / linker args …]
 #
 # The crate must be `crate-type = ["staticlib"]` and export `pulsar_main` (called by ps5_main.c).
+# CARGO_FEATURE_ARGS (optional) goes to cargo as is, e.g. "--no-default-features --features offline".
 # Needs the PS5 payload SDK ($PS5_PAYLOAD_SDK, default ~/ps5-payload-sdk) and nightly + rust-src.
 #
 # What makes Rust std work on the PS5 (all measured on FW 13.60, docs/agents/rust-on-ps5.md):
@@ -35,7 +36,7 @@ NAME_RAW="$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],
 NAME="${NAME_RAW//-/_}"
 # The build id the title compares with the payload already running (ps5/host/build.rs).
 export PULSAR_BUILD_ID="${PULSAR_BUILD_ID:-$(date +%s)}"
-(cd "$CRATE" && cargo +nightly build --release -p "$NAME_RAW" 	-Zbuild-std=std,panic_abort -Zjson-target-spec 	--target "$HERE/x86_64-pulsar-ps5.json")
+(cd "$CRATE" && cargo +nightly build --release -p "$NAME_RAW" ${CARGO_FEATURE_ARGS:-} 	-Zbuild-std=std,panic_abort -Zjson-target-spec 	--target "$HERE/x86_64-pulsar-ps5.json")
 
 LIB_SRC="$CARGO_TARGET_DIR/x86_64-pulsar-ps5/release/lib$NAME.a"
 LIB="$CARGO_TARGET_DIR/lib$NAME.ps5.a"

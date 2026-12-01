@@ -1750,7 +1750,6 @@ version = "0.1.0"
 dependencies = [
  "pulsar-release",
  "serde_json",
- "ureq",
 ]
 
 [[package]]

@@ -25,7 +25,7 @@ png = "0.18"
 jpeg-encoder = "0.7"
 # The pictures hosts send of themselves (PNG or JPEG).
 jpeg-decoder = { version = "0.3", default-features = false }
-# In-app updates: the releases of PulsarDesk/pulsar-embedded, checked and installed (shared with pulsar-app.elf).
+# In-app updates: the releases of PulsarDesk/pulsar-embedded, checked and installed (shared with the app installers).
 pulsar-release = { path = "../release" }
 
 # The console's half: capture, virtual controllers, the host engine on them.

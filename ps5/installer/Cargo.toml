@@ -4,13 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "pulsar-app.elf: installs the Pulsar app on a jailbroken PS5 from one payload (latest signed release)."
+description = "Installs the Pulsar app on a jailbroken PS5 from one payload: pulsar-app-installer-online.elf (downloads the latest signed release) or pulsar-app-installer-offline.elf (carries the app)."
 publish = false
+build = "build.rs"
 
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = ["online"]
+# pulsar-app-installer-online.elf: downloads the latest signed release (HTTPS).
+online = ["pulsar-release/net"]
+# pulsar-app-installer-offline.elf: the release's app archive is built in (PULSAR_APP_ZIP at build time); no
+# network or TLS. Build with `--no-default-features --features offline`.
+offline = []
+
 [dependencies]
-pulsar-release = { path = "../release" }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+pulsar-release = { path = "../release", default-features = false }
 serde_json = "1"

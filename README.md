@@ -79,10 +79,18 @@ versions in that range should work but have not been tried; a short
 You need a jailbroken PS5 with an **ELF loader** listening on port 9021 and a homebrew title loader that registers
 folders under `/data/homebrew/` (for example **ShadowMountPlus**).
 
-**Easiest:** send **`pulsar-app.elf`** from the [latest release](https://github.com/PulsarDesk/pulsar-embedded/releases/latest)
-to the ELF loader (port 9021). It downloads the latest signed release, checks it, puts the app in
-`/data/homebrew/PPSA78572` and asks ShadowMountPlus (1.7beta8 or later, with its API on) to register it. A
-notification says when Pulsar is ready in the Media row. It writes nothing outside `/data`.
+**Easiest:** send one installer from the [latest release](https://github.com/PulsarDesk/pulsar-embedded/releases/latest)
+to the ELF loader (port 9021). Both put the app in `/data/homebrew/PPSA78572` and ask ShadowMountPlus (1.7beta8 or
+later, with its API on) to register it. A notification says when Pulsar is ready in the Media row. Neither writes
+anything outside `/data`.
+
+| Installer | What it does | Needs |
+| --- | --- | --- |
+| **`pulsar-app-installer-online.elf`** | Downloads the latest signed release, checks its signature and every file, installs it | Internet on the console |
+| **`pulsar-app-installer-offline.elf`** | Carries the app of its own release inside it and installs that | Nothing: works without a network |
+
+Either way, later versions come through the app's own updates (see **Updates** below). If the app is already
+installed, both only ask the title loader to register it again.
 
 **By hand:**
 
@@ -130,6 +138,9 @@ bash ps5sys/build-elf.sh ps5/host ps5/host/out/host.elf \
 mkdir -p app/payloads && cp ps5/host/out/host.elf app/payloads/
 bash app/tools/setup.sh                                      # once: the title's packaging tools
 (cd app && bash build.sh)                                    # the app -> app/out/PPSA78572/
+bash ps5sys/build-elf.sh ps5/installer ps5/installer/out/pulsar-app-installer-online.elf
+(cd app/out && zip -qr ../../app.zip PPSA78572)              # the offline installer carries this archive
+PULSAR_APP_ZIP="$PWD/app.zip" CARGO_FEATURE_ARGS="--no-default-features --features offline"   bash ps5sys/build-elf.sh ps5/installer ps5/installer/out/pulsar-app-installer-offline.elf
 ```
 
 PC-side tests (any OS): `cargo test --workspace` here (engines, RTP, UI) and `cargo test -p pulsar-ps5-host` in
@@ -144,6 +155,7 @@ More: [app/README.md](app/README.md) (the title's build), [docs/agents/rust-on-p
 | --- | --- |
 | `ps5/host` | The payload: host backends, the app's logic, the link to the title |
 | `ps5/avcap` | The console's capture and hardware encoder |
+| `ps5/installer`, `ps5/release` | The two app installers; finding, checking and installing a release (also the in-app updates) |
 | `crates/pulsar-host-engine`, `crates/pulsar-client-engine` | Portable Pulsar host and client on `pulsar-core` |
 | `crates/pulsar-console-ui` | The app's interface (software renderer) |
 | `crates/ps5-input` | Virtual DualSense / keyboard / mouse on the console |

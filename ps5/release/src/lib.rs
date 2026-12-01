@@ -1,5 +1,5 @@
 //! Releases of `PulsarDesk/pulsar-embedded`: finding the latest, checking it and installing the app from it. Used
-//! by the host payload (the app's in-app updates) and by `pulsar-app.elf` (a first install from one payload).
+//! by the host payload (the app's in-app updates) and by the app installers (`ps5/installer`: a first install from one payload).
 //!
 //! A release carries `update.json` (version, notes, the app archive and every file in it with its size and
 //! SHA-256), `update.json.sig` (its minisign signature, as the Tauri signer writes it: base64 of the signature
@@ -8,10 +8,12 @@
 //! the payload runs with the console's full rights, so an unsigned or altered file never reaches the app folder.
 //!
 //! Everything here blocks (HTTPS through rustls with bundled root certificates): call it from a thread of its own.
+//! Without the `net` feature only [`install_archive`] is left: the offline installer carries the archive itself.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "net")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Where the releases are.
@@ -21,9 +23,12 @@ pub const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZX
 /// The app folder the archive's `PPSA78572/` goes into.
 pub const APP_DIR: &str = "/data/homebrew/PPSA78572";
 const ARCHIVE_PREFIX: &str = "PPSA78572/";
+#[cfg(feature = "net")]
 const AGENT: &str = concat!("pulsar-embedded/", env!("CARGO_PKG_VERSION"));
 /// The largest manifest, signature and archive taken (a bigger answer is not ours).
+#[cfg(feature = "net")]
 const MANIFEST_MAX: u64 = 1 << 20;
+#[cfg(feature = "net")]
 const ARCHIVE_MAX: u64 = 256 << 20;
 
 /// This payload's version: the release's (set by CI at build time), else the crate's.
@@ -49,6 +54,7 @@ pub struct Manifest {
 }
 
 /// A release found newer than this one, with where its archive is.
+#[cfg(feature = "net")]
 #[derive(Clone, Debug)]
 pub struct Release {
 	pub manifest: Manifest,
@@ -177,11 +183,13 @@ pub fn verify(pubkey_b64: &str, data: &[u8], sig_b64: &str) -> Result<(), String
 	Ok(())
 }
 
+#[cfg(feature = "net")]
 fn sha256_hex(data: &[u8]) -> String {
 	use sha2::Digest;
 	sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(feature = "net")]
 fn agent() -> ureq::Agent {
 	ureq::Agent::config_builder()
 		.timeout_global(Some(std::time::Duration::from_secs(600)))
@@ -191,17 +199,20 @@ fn agent() -> ureq::Agent {
 		.into()
 }
 
+#[cfg(feature = "net")]
 fn get_bytes(agent: &ureq::Agent, url: &str, max: u64) -> Result<Vec<u8>, String> {
 	let mut res = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
 	res.body_mut().with_config().limit(max).read_to_vec().map_err(|e| format!("{url}: {e}"))
 }
 
+#[cfg(feature = "net")]
 /// The latest release when it is newer than this payload and its manifest verifies.
 pub fn check() -> Result<Option<Release>, String> {
 	let rel = latest()?;
 	Ok(newer(&rel.manifest.version, current_version()).then_some(rel))
 }
 
+#[cfg(feature = "net")]
 /// The latest release, whatever its version, once its manifest verifies.
 pub fn latest() -> Result<Release, String> {
 	// The release's own download links, not the GitHub API: the API allows 60 requests an hour per address
@@ -231,6 +242,7 @@ pub enum Step {
 	Installing,
 }
 
+#[cfg(feature = "net")]
 /// Downloads, checks and installs `rel` into `app_dir` (staging in `state_dir`), telling `progress` where it is.
 /// `cancel` stops the download (the error is then "stopped"). `fresh`: the folder may not exist yet (a first
 /// install); otherwise it must hold the app. The files go in one by one through a temporary name and a rename, so
@@ -289,7 +301,12 @@ pub fn install(
 	}
 
 	progress(Step::Installing);
-	for (tmp, dest) in &ready {
+	place(&ready, &staging)
+}
+
+/// Moves the staged files to their places, each through a temporary name and a rename, then drops the staging.
+fn place(ready: &[(PathBuf, PathBuf)], staging: &Path) -> Result<(), String> {
+	for (tmp, dest) in ready {
 		if let Some(dir) = dest.parent() {
 			std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 		}
@@ -298,8 +315,47 @@ pub fn install(
 		std::fs::copy(tmp, &next).map_err(|e| format!("{}: {e}", next.display()))?;
 		std::fs::rename(&next, dest).map_err(|e| format!("{}: {e}", dest.display()))?;
 	}
-	let _ = std::fs::remove_dir_all(&staging);
+	let _ = std::fs::remove_dir_all(staging);
 	Ok(())
+}
+
+/// Installs the app from an archive in hand (the release's `pulsar-ps5-v<version>.zip`, built into the offline
+/// installer): every file under `PPSA78572/` goes into `app_dir` (staging in `state_dir`). There is no manifest
+/// to check it against: the archive came inside the payload itself, and each entry's CRC-32 is checked as it is
+/// read. A path that could leave the app folder is refused.
+pub fn install_archive(zip: &[u8], app_dir: &Path, state_dir: &Path, progress: &mut dyn FnMut(Step)) -> Result<usize, String> {
+	progress(Step::Verifying);
+	let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| format!("archive: {e}"))?;
+	let staging = state_dir.join("install-staging");
+	let _ = std::fs::remove_dir_all(&staging);
+	let mut ready: Vec<(PathBuf, PathBuf)> = Vec::new();
+	for i in 0..archive.len() {
+		let mut entry = archive.by_index(i).map_err(|e| format!("archive: {e}"))?;
+		if entry.is_dir() {
+			continue;
+		}
+		let name = entry.name().map_err(|e| format!("archive: {e}"))?.to_string();
+		let Some(rel) = name.strip_prefix(ARCHIVE_PREFIX) else {
+			continue;
+		};
+		if !safe_relative(rel) {
+			return Err(format!("{name}: not a path inside the app folder"));
+		}
+		let mut data = Vec::with_capacity(entry.size() as usize);
+		entry.read_to_end(&mut data).map_err(|e| format!("{rel}: {e}"))?;
+		let tmp = staging.join(rel);
+		if let Some(dir) = tmp.parent() {
+			std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+		}
+		std::fs::write(&tmp, &data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+		ready.push((tmp, app_dir.join(rel)));
+	}
+	if !ready.iter().any(|(_, dest)| dest == &app_dir.join("eboot.bin")) {
+		return Err("the archive holds no app (eboot.bin is missing)".into());
+	}
+	progress(Step::Installing);
+	place(&ready, &staging)?;
+	Ok(ready.len())
 }
 
 #[cfg(test)]
@@ -334,6 +390,38 @@ mod tests {
 		assert!(!safe_relative("/abs"));
 		assert!(!safe_relative("a/../b"));
 		assert!(safe_relative("payloads/host.elf"));
+	}
+
+	/// A zip as the release builds it (`zip -r out.zip PPSA78572`).
+	fn app_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+		use std::io::Write;
+		let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+		let opt = zip::write::SimpleFileOptions::default();
+		for (name, data) in files {
+			w.start_file(*name, opt).unwrap();
+			w.write_all(data).unwrap();
+		}
+		w.finish().unwrap().into_inner()
+	}
+
+	#[test]
+	fn an_archive_in_hand_installs_the_app_folder() {
+		let root = std::env::temp_dir().join(format!("pulsar-release-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		let (app, state) = (root.join("app"), root.join("state"));
+		let zip = app_zip(&[("PPSA78572/eboot.bin", b"boot"), ("PPSA78572/payloads/host.elf", b"elf"), ("README", b"x")]);
+		let n = install_archive(&zip, &app, &state, &mut |_| {}).expect("installs");
+		assert_eq!(n, 2);
+		assert_eq!(std::fs::read(app.join("eboot.bin")).unwrap(), b"boot");
+		assert_eq!(std::fs::read(app.join("payloads/host.elf")).unwrap(), b"elf");
+		assert!(!state.join("install-staging").exists());
+
+		let no_app = app_zip(&[("PPSA78572/payloads/host.elf", b"elf")]);
+		assert!(install_archive(&no_app, &root.join("app2"), &state, &mut |_| {}).is_err());
+		let escape = app_zip(&[("PPSA78572/eboot.bin", b"boot"), ("PPSA78572/../evil", b"x")]);
+		assert!(install_archive(&escape, &root.join("app3"), &state, &mut |_| {}).is_err());
+		assert!(!root.join("evil").exists());
+		let _ = std::fs::remove_dir_all(&root);
 	}
 
 	#[test]

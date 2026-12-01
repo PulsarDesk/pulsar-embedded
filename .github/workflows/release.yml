@@ -13,7 +13,8 @@ name: Main pipeline
 # Release assets:
 #   pulsar-ps5-v<version>.zip   the application folder PPSA78572/ (manual install)
 #   host.elf                    the payload alone (host without the app)
-#   pulsar-app.elf              installs the app from one payload (the latest signed release)
+#   pulsar-app-installer-online.elf   installs the app from one payload (the latest signed release)
+#   pulsar-app-installer-offline.elf  installs the app from one payload (this release's app built in)
 #   app__<path>                 every file of the application folder, for the in-app updater
 #   update.json, update.json.sig  the updater's manifest and its signature
 # The updater reads https://github.com/<repo>/releases/latest/download/update.json (+ .sig).
