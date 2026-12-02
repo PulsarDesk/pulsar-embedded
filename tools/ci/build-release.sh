@@ -25,7 +25,7 @@ out=$(cd "$out" && pwd)
 
 # The title's version (build-time edit of the checkout; never committed).
 content=$(printf '%02d.%03d.%03d' "$major" "$minor" "$patch")
-python3 - "$repo/app/sce_sys/param.json" "$content" <<'PY'
+python3 - "$repo/app/sce_sys/param.in.json" "$content" <<'PY'
 import json, sys
 path, content = sys.argv[1], sys.argv[2]
 with open(path, encoding="utf-8") as f:
@@ -49,7 +49,7 @@ cp "$repo/ps5/host/out/host.elf" "$repo/app/payloads/host.elf"
 
 # The title (its folder ships the payload above in payloads/).
 (cd "$repo/app" && bash build.sh)
-title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$repo/app/sce_sys/param.json")
+title=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$repo/app/sce_sys/param.in.json")
 folder="$repo/app/out/$title"
 [[ -f $folder/eboot.bin && -f $folder/payloads/host.elf ]] || { echo "application folder incomplete: $folder" >&2; exit 2; }
 

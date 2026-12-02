@@ -1,5 +1,9 @@
 # Notes on `param.json`
 
+The committed file is `param.in.json`; `build.sh` ships it as `sce_sys/param.json`. It is not named
+`param.json` in the repository so that the PS5 homebrew catalog reads the `contentVersion` each release really
+ships (stamped by `tools/ci/build-release.sh`) from the release `.zip`, not the template's.
+
 JSON has no comments, so the reasons live here. Section numbers refer to
 `docs/spec/ps5-app-native.md`; nothing below was checked on a console by this project yet.
 

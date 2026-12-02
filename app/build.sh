@@ -53,7 +53,7 @@ printf '%s  %s\n' "$libc_prx_sha256" "$cache/runtime/libc.prx" | sha256sum --che
     die "libc.prx in the cache does not have the pinned digest; run tools/setup.sh again"
 
 # ---- metadata checks -------------------------------------------------------------------------
-read -r title_id app_version < <(python3 - "$app/sce_sys/param.json" "$app/sce_sys/icon0.png" <<'PY'
+read -r title_id app_version < <(python3 - "$app/sce_sys/param.in.json" "$app/sce_sys/icon0.png" <<'PY'
 import json, re, struct, sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
@@ -156,7 +156,10 @@ mkdir -p "$out/sce_sys" "$out/sce_module"
 
 # ---- stage 7: the application folder --------------------------------------------------------------
 cp "$cache/runtime/libc.prx" "$out/sce_module/libc.prx"
-cp "$app/sce_sys/param.json" "$app/sce_sys/icon0.png" "$out/sce_sys/"
+# The committed template is param.in.json, so the homebrew catalog reads the release's real contentVersion
+# from the shipped .zip instead of the template's (tools/ci/build-release.sh stamps it).
+cp "$app/sce_sys/param.in.json" "$out/sce_sys/param.json"
+cp "$app/sce_sys/icon0.png" "$out/sce_sys/"
 cp "$app/LICENSES.md" "$out/LICENSES.md"
 # Payload ELFs the title will send to the ELF loader (the Pulsar host), if any are staged.
 [[ ! -d $app/payloads ]] || cp -R "$app/payloads" "$out/payloads"
