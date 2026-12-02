@@ -41,7 +41,7 @@ fi
 "$HOME/ps5-payload-sdk/bin/prospero-llvm-config" --version
 
 say "nightly Rust + rust-src"
-rustup toolchain install nightly --profile minimal --component rust-src
+rustup toolchain install "$(tr -d '[:space:]' < "$(dirname "${BASH_SOURCE[0]}")/../../ps5sys/rust-nightly")" --profile minimal --component rust-src
 
 say "ProsperoLight $PROSPEROLIGHT_COMMIT (PIE -> FSELF tools for the title)"
 pl="$HOME/ProsperoLight"
