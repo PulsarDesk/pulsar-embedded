@@ -1185,6 +1185,31 @@ fn host_tools_for_the_connected_device() {
 	rig.press(buttons::DOWN);
 	rig.press(buttons::CROSS);
 	assert_eq!(rig.take(), vec![Action::HostKick]);
+	// Devices watching the shared stream: a row each after Disconnect, giving or taking that one's controls.
+	rig.set(|s| {
+		if let HostState::Running { session: Some(sess), .. } = &mut s.host {
+			sess.watchers = 2;
+			sess.watching = vec![
+				HostWatcher { id: 7, peer: String::from("Phone"), blocked: true },
+				HostWatcher { id: 9, peer: String::from("Tablet"), blocked: false },
+			];
+		}
+	});
+	for (downs, want) in [(3, Action::HostBlockSession { id: 7, blocked: false }), (4, Action::HostBlockSession { id: 9, blocked: true })] {
+		rig.press(buttons::OPTIONS);
+		for _ in 0..downs {
+			rig.press(buttons::DOWN);
+		}
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.take(), vec![want]);
+	}
+	// The one-time password stays last.
+	rig.press(buttons::OPTIONS);
+	for _ in 0..5 {
+		rig.press(buttons::DOWN);
+	}
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::HostNewPassword]);
 }
 
 #[test]

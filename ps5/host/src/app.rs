@@ -50,6 +50,11 @@ pub trait HostControl: Send + Sync + 'static {
 		true
 	}
 	fn set_one_time(&self, _on: bool) {}
+	/// "Start new connections without control" (off by default), kept for the next start too.
+	fn start_view_only(&self) -> bool {
+		false
+	}
+	fn set_start_view_only(&self, _on: bool) {}
 	/// The relay the host registers with (`host:port`); empty = it has none of its own.
 	fn relay(&self) -> String;
 	/// Another relay: kept for the next start, and a running host starts again on it.
@@ -87,6 +92,8 @@ pub trait HostControl: Send + Sync + 'static {
 	/// The connected device: disconnect it, take its controls (it keeps watching), a chat line to it.
 	fn kick(&self) {}
 	fn set_blocked(&self, _blocked: bool) {}
+	/// The same for a device that watches the shared stream (its session id).
+	fn set_session_blocked(&self, _id: u64, _blocked: bool) {}
 	fn send_chat(&self, _text: &str) {}
 	/// The menus' pulse on the controller of the device that controls this PS5 (`strength` 0..2); false when no
 	/// device does (the console's own pad pulses then). `pulse_off` ends it.
@@ -230,6 +237,7 @@ fn settings_json(s: &Settings) -> serde_json::Value {
 	});
 	// (Outside the macro: one more key there passes its recursion limit.)
 	v["surround"] = s.surround.key().into();
+	v["watch_only"] = s.watch_only.into();
 	v
 }
 
@@ -326,6 +334,7 @@ fn settings_from(v: &serde_json::Value, base: Settings) -> Settings {
 		("ds5_haptics", &mut s.ds5_haptics),
 		("ds5_degrade", &mut s.ds5_degrade),
 		("touchpad_mouse", &mut s.touchpad_mouse),
+		("watch_only", &mut s.watch_only),
 		("upscale", &mut s.upscale),
 		("screen_adapt", &mut s.screen_adapt),
 		("stats_detail", &mut s.stats_detail),
@@ -1509,6 +1518,7 @@ impl Brain {
 		params.adaptive = s.adaptive;
 		params.ladder = s.adaptive && s.ladder;
 		params.probe = s.probe;
+		params.watch_only = self.settings.watch_only;
 		// Speed: no parity to wait for; a lost frame is repaired instead.
 		params.fec = s.quality != pulsar_console_ui::QualityPref::Speed;
 		let config = self.client_config();
@@ -1671,6 +1681,7 @@ impl Brain {
 		params.adapt = s.screen_adapt.then(|| Self::pane_size(layout));
 		params.fps = self.split_fps();
 		params.audio = false;
+		params.watch_only = self.settings.watch_only;
 		params.codec = match s.codec {
 			CodecPref::Auto => None,
 			CodecPref::H265 => Some(Codec::H265),
@@ -2000,6 +2011,17 @@ impl Brain {
 	}
 
 	/// The screen the stream menu works on: the one controller 1 plays (0 = the first screen, the main session).
+	/// The session the stream menu works on: the menu's screen's.
+	fn menu_client(&self) -> Option<&Client> {
+		match self.menu_pane() {
+			0 => match &self.conn {
+				Conn::Live { client, .. } => Some(client),
+				_ => None,
+			},
+			pane => self.splits.iter().find(|s| s.pane == pane).and_then(|s| s.client.as_ref()),
+		}
+	}
+
 	fn menu_pane(&self) -> u8 {
 		if self.split_on() {
 			self.split_players[0].unwrap_or(0)
@@ -2524,6 +2546,12 @@ impl Brain {
 					SettingChange::Ds5Degrade(v) => s.ds5_degrade = v,
 					SettingChange::MouseSpeed(v) => s.mouse_speed = v,
 					SettingChange::TouchpadMouse(v) => s.touchpad_mouse = v,
+					// For the sessions started from now on; a running one is switched in its stream menu.
+					SettingChange::WatchOnly(v) => s.watch_only = v,
+					SettingChange::HostStartViewOnly(v) => {
+						s.host_start_view_only = v;
+						self.host.set_start_view_only(v);
+					}
 					SettingChange::ScreenAdapt(v) => s.screen_adapt = v,
 					SettingChange::HostMaxMbps(v) => {
 						s.host_max_mbps = v;
@@ -2776,6 +2804,7 @@ impl Brain {
 			}
 			Action::HostSendChat(text) => self.host.send_chat(&text),
 			Action::HostBlock(on) => self.host.set_blocked(on),
+			Action::HostBlockSession { id, blocked } => self.host.set_session_blocked(id, blocked),
 			Action::HostKick => self.host.kick(),
 			Action::HostNewPassword => self.host.new_password(),
 			Action::SendClipboard(text) => {
@@ -2809,6 +2838,21 @@ impl Brain {
 					} else {
 						t.shown.error = Some("That code is not right. Check the time on your phone and try again.".to_string());
 					}
+				}
+			}
+			Action::SetWatchOnly(on) => {
+				if on {
+					// The pad as it is now (at rest while the menu is open) goes first: a DualSense report is not among
+					// what the engine lets go of by itself.
+					self.feed_pad();
+				}
+				if let Some(client) = self.menu_client() {
+					client.set_watch_only(on);
+					log!("client: only watch {} (screen {})", if on { "on" } else { "off" }, self.menu_pane() + 1);
+				}
+				let watch = self.menu_client().is_some_and(Client::watch_only);
+				if let ClientState::Streaming(st) = &mut self.client {
+					st.watch = watch;
 				}
 			}
 			Action::SetMic(on) => {
@@ -3539,6 +3583,7 @@ impl Brain {
 					hdr_offered: self.host_hdr,
 					pair: self.pair.clone(),
 					mic: self.mic_on,
+					watch: self.menu_client().is_some_and(Client::watch_only),
 					displays: self.displays.iter().map(|(_, name)| name.clone()).collect(),
 					split: if self.split_mode || !self.splits.is_empty() { self.split_layout } else { 0 },
 					split_peer: self.splits.iter().map(|s| group(&s.id)).collect::<Vec<_>>().join(", "),
@@ -3665,6 +3710,7 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 	(settings.host_unattended, settings.host_password) = host.access();
 	settings.host_totp = host.totp();
 	settings.host_one_time = host.one_time() || settings.host_password.is_none();
+	settings.host_start_view_only = host.start_view_only();
 	// The host's relay is the console's relay (a payload without the app has only that one).
 	let relay = host.relay();
 	if !relay.trim().is_empty() {

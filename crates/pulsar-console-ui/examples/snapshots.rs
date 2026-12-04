@@ -279,6 +279,7 @@ fn main() {
 				view_only: false,
 				blocked: false,
 				watchers: 0,
+				watching: Vec::new(),
 				rtt_ms: 6,
 			});
 		}

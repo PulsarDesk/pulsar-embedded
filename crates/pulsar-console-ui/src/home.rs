@@ -465,7 +465,8 @@ impl Ui {
 				if let HostState::Running { session, .. } = &self.app.host {
 					let peer = session.as_ref().map(|s| s.peer.clone());
 					let blocked = session.as_ref().is_some_and(|s| s.blocked);
-					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), peer.as_deref(), blocked)));
+					let watching = session.as_ref().map(|s| s.watching.clone()).unwrap_or_default();
+					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), peer.as_deref(), blocked, &watching)));
 				}
 			}
 			Ev::Press(buttons::OPTIONS) => {
@@ -989,6 +990,10 @@ impl Ui {
 				if sess.view_only {
 					line.push_str(" \u{00b7} ");
 					line.push_str(tr(l, "view only"));
+				} else if sess.blocked {
+					// Its controls are blocked (taken, or "Start new connections without control"): Options gives them.
+					line.push_str(" \u{00b7} ");
+					line.push_str(tr(l, "no control"));
 				}
 				s.text_fit(bx, r.y + 238, Face::Body, T_SMALL, MUTED, &line, inner_w);
 			}

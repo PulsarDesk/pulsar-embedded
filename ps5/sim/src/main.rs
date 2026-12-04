@@ -50,7 +50,7 @@ impl HostControl for StubHost {
 			id: Some("590374812".to_string()),
 			name: "PS5".to_string(),
 			relay_ok: true,
-			session: self.session.then(|| HostSession { peer: "Laptop".into(), codec: "H265".into(), width: 1920, height: 1080, fps: 60, kbps: 14000, rtt_ms: 4, view_only: false, blocked: false, watchers: 0 }),
+			session: self.session.then(|| HostSession { peer: "Laptop".into(), codec: "H265".into(), width: 1920, height: 1080, fps: 60, kbps: 14000, rtt_ms: 4, view_only: false, blocked: false, watchers: 0, watching: Vec::new() }),
 			// Unattended access shows no password.
 			otp: if self.access.lock().unwrap().0 { None } else { Some("96r4-eruy".to_string()) },
 			incoming: self.incoming.lock().unwrap().clone(),

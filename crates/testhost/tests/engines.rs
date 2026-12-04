@@ -69,6 +69,12 @@ struct RigOptions {
 	fail_first_open: bool,
 	/// The person at the host: answers every request with this.
 	approve: Option<pulsar_host_engine::Approval>,
+	/// `Config::start_view_only`.
+	start_view_only: bool,
+	/// The input sink takes several players (watchers of a shared stream play).
+	players: bool,
+	/// `HostExtras::wake_info`.
+	wake: Option<(String, u64)>,
 }
 
 impl RigOptions {
@@ -83,6 +89,9 @@ impl RigOptions {
 			drop_filter: None,
 			fail_first_open: false,
 			approve: None,
+			start_view_only: false,
+			players: false,
+			wake: None,
 		}
 	}
 }
@@ -111,6 +120,7 @@ async fn rig(o: RigOptions) -> Option<Rig> {
 		device_name: "Test Host".into(),
 		unattended_access: o.unattended,
 		connect_password: o.password.into(),
+		start_view_only: o.start_view_only,
 		..Config::default()
 	};
 	let mut config = HostConfig::in_memory(core, dir.join("host.key"));
@@ -120,7 +130,8 @@ async fn rig(o: RigOptions) -> Option<Rig> {
 	config.options.fec_from_start = o.fec_from_start;
 	config.options.busy = o.busy;
 
-	let input = LogInput::new(false);
+	let mut input = LogInput::new(false);
+	input.players = o.players;
 	let events = Arc::new(Mutex::new(Vec::new()));
 	let sink = {
 		let events = events.clone();
@@ -138,7 +149,10 @@ async fn rig(o: RigOptions) -> Option<Rig> {
 			answer
 		}))
 	});
-	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, ..HostExtras::default() }).await.unwrap();
+	let wake_info = o.wake.map(|w| -> pulsar_host_engine::WakeInfoFn { Arc::new(move || Some(w.clone())) });
+	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, wake_info, ..HostExtras::default() })
+		.await
+		.unwrap();
 	host.wait_registered(Duration::from_secs(5)).await.expect("the host registers with the local relay");
 	Some(Rig { relay: relay_addr, host, codec: o.codec, frames, log, input, events, dir, params })
 }
@@ -784,6 +798,119 @@ async fn a_view_only_device_watches_and_its_input_is_dropped() {
 		.collect();
 	assert_eq!(started, vec![pulsar_host_engine::AuthVia::Operator; 2]);
 	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_connection_starts_without_control_until_the_host_gives_it() {
+	let mut o = RigOptions::new(Codec::H264);
+	o.start_view_only = true;
+	let Some(rig) = rig(o).await else { return };
+	let rec = Rec::default();
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
+	until("it watches", Duration::from_secs(10), || rec.frames() >= 10).await;
+	let session = rig
+		.host_events()
+		.into_iter()
+		.find_map(|e| match e {
+			HostEvent::SessionStarted { peer, .. } => Some(peer),
+			_ => None,
+		})
+		.expect("a session");
+	assert!(session.blocked && !session.view_only, "{session:?}");
+	let mut pad = GamepadState::default();
+	pad.set(button::A, true);
+	client.send_gamepad(0, GamepadKind::Ds5, pad);
+	client.send_input(InputEvent::Key { code: 30, down: true });
+	tokio::time::sleep(Duration::from_millis(800)).await;
+	assert!(rig.input.events.lock().unwrap().is_empty(), "input reached the console before control was given");
+
+	// Control given: its input arrives.
+	rig.host.set_blocked(session.session, false);
+	client.send_input(InputEvent::Key { code: 31, down: true });
+	until("the key arrives", Duration::from_secs(5), || {
+		rig.input.events.lock().unwrap().iter().any(|e| matches!(e, InputEvent::Key { code: 31, down: true }))
+	})
+	.await;
+
+	// Taken again: what it held is released, and its input is dropped again.
+	let releases = rig.input.releases.load(Ordering::SeqCst);
+	rig.host.set_blocked(session.session, true);
+	assert_eq!(rig.input.releases.load(Ordering::SeqCst), releases + 1, "held input released on block");
+	let seen = rig.input.events.lock().unwrap().len();
+	client.send_input(InputEvent::Key { code: 32, down: true });
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(!rig.input.events.lock().unwrap()[seen..].iter().any(|e| matches!(e, InputEvent::Key { code: 32, .. })));
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_details_wait_until_the_session_has_control() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.password = "secret";
+	o.start_view_only = true;
+	o.wake = Some((String::from("aa:bb:cc:dd:ee:ff"), 42));
+	let Some(rig) = rig(o).await else { return };
+	let rec = Rec::default();
+	let mut p = rig.params();
+	p.password = String::from("secret");
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
+	until("frames", Duration::from_secs(10), || rec.frames() >= 20).await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	let wake = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::WakeInfo { credential: 42, .. }));
+	assert!(!rec.has_event(wake), "a session without control got the wake details");
+	let session = started(&rig)[0].session;
+	rig.host.set_blocked(session, false);
+	until("the wake details", Duration::from_secs(5), || rec.has_event(wake)).await;
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_given_control_plays_on_devices_of_its_own() {
+	let mut o = RigOptions::new(Codec::H265);
+	o.busy = BusyPolicy::Share;
+	o.players = true;
+	o.start_view_only = true;
+	let Some(rig) = rig(o).await else { return };
+	let a = Rec::default();
+	let client_a = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(a.clone())).await.unwrap();
+	until("A streams", Duration::from_secs(10), || a.frames() >= 20).await;
+	let b = Rec::default();
+	let client_b = Client::connect(&rig.client_config("b.key"), rig.params(), Box::new(b.clone())).await.unwrap();
+	until("B watches", Duration::from_secs(10), || b.frames() >= 20).await;
+	let sessions = started(&rig);
+	assert_eq!(sessions.len(), 2);
+	assert!(sessions.iter().all(|s| s.blocked), "{sessions:?}");
+	client_b.send_input(InputEvent::Key { code: 7, down: true });
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(rig.input.events.lock().unwrap().is_empty(), "a blocked watcher's input arrived");
+	// The watcher (not the owner) gets the controls: its input arrives, the owner's still does not.
+	rig.host.set_blocked(sessions[1].session, false);
+	client_b.send_input(InputEvent::Key { code: 8, down: true });
+	client_a.send_input(InputEvent::Key { code: 9, down: true });
+	until("B's key arrives", Duration::from_secs(3), || {
+		rig.input.events.lock().unwrap().iter().any(|e| matches!(e, InputEvent::Key { code: 8, down: true }))
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	assert!(!rig.input.events.lock().unwrap().iter().any(|e| matches!(e, InputEvent::Key { code: 9, .. })));
+	client_b.disconnect().await;
+	client_a.disconnect().await;
+	rig.host.stop().await;
+}
+
+/// The sessions let in so far, in order.
+fn started(rig: &Rig) -> Vec<pulsar_host_engine::PeerInfo> {
+	rig.host_events()
+		.into_iter()
+		.filter_map(|e| match e {
+			HostEvent::SessionStarted { peer, .. } => Some(peer),
+			_ => None,
+		})
+		.collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

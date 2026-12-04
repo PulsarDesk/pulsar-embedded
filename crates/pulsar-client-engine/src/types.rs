@@ -244,6 +244,9 @@ pub struct ConnectParams {
 	/// fed through this engine's gate): keyframe requests then back off to 1 s at most
 	/// instead of 4 s.
 	pub freezes_until_keyframe: bool,
+	/// "Only watch": the session starts sending the host no input ([`crate::Client::set_watch_only`] turns it
+	/// off).
+	pub watch_only: bool,
 }
 
 impl ConnectParams {
@@ -283,6 +286,7 @@ impl ConnectParams {
 			launch: None,
 			connect_timeout: Duration::from_secs(20),
 			freezes_until_keyframe: true,
+			watch_only: false,
 		}
 	}
 }

@@ -155,6 +155,9 @@ pub struct PeerInfo {
 	pub transport: &'static str,
 	/// Let in to watch only: its input is dropped.
 	pub view_only: bool,
+	/// Its controls start blocked ("Start new connections without control", `Config::start_view_only`): its input
+	/// is dropped until the host's user gives them ([`crate::Host::set_blocked`] with `false`).
+	pub blocked: bool,
 }
 
 /// How a client got in.

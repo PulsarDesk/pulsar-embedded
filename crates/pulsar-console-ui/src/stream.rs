@@ -54,6 +54,8 @@ enum MRow {
 	Detail,
 	/// The touchpad moves the host's pointer.
 	TouchMouse,
+	/// "Only watch": this session sends its host no input.
+	Watch,
 	/// HDR10 asked of the host (the stream restarts).
 	Hdr,
 	/// One of Settings' own rows (its values, steps and switch).
@@ -111,7 +113,7 @@ const HOME: [MRow; 8] = [
 	MRow::SettingsPage,
 ];
 /// The settings page behind the first page's Settings button.
-const SETTINGS: [MRow; 25] = [
+const SETTINGS: [MRow; 26] = [
 	MRow::Monitor,
 	MRow::Resolution,
 	MRow::Fps,
@@ -129,6 +131,7 @@ const SETTINGS: [MRow; 25] = [
 	MRow::Audio,
 	MRow::Opt(crate::settings::Row::AudioQuality),
 	MRow::Opt(crate::settings::Row::Surround),
+	MRow::Watch,
 	MRow::TouchMouse,
 	MRow::Opt(crate::settings::Row::MouseSpeed),
 	MRow::Opt(crate::settings::Row::PadEmulation),
@@ -287,6 +290,7 @@ impl Ui {
 							self.apply_setting(SettingChange::TouchpadMouse(on))
 						}
 						MRow::Mic if self.stream_mic() != on => self.act(Action::SetMic(on)),
+						MRow::Watch if self.stream_watch() != on => self.act(Action::SetWatchOnly(on)),
 						MRow::Detail if self.settings.stats_detail != on => {
 							self.apply_setting(SettingChange::StatsDetail(on))
 						}
@@ -314,6 +318,7 @@ impl Ui {
 					MRow::TouchMouse => self.apply_setting(SettingChange::TouchpadMouse(!self.settings.touchpad_mouse)),
 					MRow::Hdr => self.set_hdr(!self.settings.hdr),
 					MRow::Mic => self.act(Action::SetMic(!self.stream_mic())),
+					MRow::Watch => self.act(Action::SetWatchOnly(!self.stream_watch())),
 					MRow::Detail => self.apply_setting(SettingChange::StatsDetail(!self.settings.stats_detail)),
 					// On a split screen only the menu's screen ends, and the set-up comes back.
 					MRow::Disconnect if self.app.split.layout != 0 && self.menu_pane() > 0 => {
@@ -476,6 +481,10 @@ impl Ui {
 
 	fn stream_mic(&self) -> bool {
 		matches!(&self.app.client, ClientState::Streaming(st) if st.mic)
+	}
+
+	fn stream_watch(&self) -> bool {
+		matches!(&self.app.client, ClientState::Streaming(st) if st.watch)
 	}
 
 	fn set_show_stats(&mut self, on: bool) {
@@ -899,11 +908,12 @@ impl Ui {
 					s.text(r.x + 28 + lw + 24, by, Face::Body, T_SMALL, ink, now_is);
 					widgets::switch(s, r.right() - 24 - widgets::SWITCH_W, r.cy() - widgets::SWITCH_H / 2, self.settings.hdr, true);
 				}
-				MRow::Stats | MRow::Audio | MRow::Mic | MRow::Detail | MRow::TouchMouse => {
+				MRow::Stats | MRow::Audio | MRow::Mic | MRow::Detail | MRow::TouchMouse | MRow::Watch => {
 					let (label, on) = match row {
 						MRow::Stats => ("Stats", self.settings.show_stats),
 						MRow::Audio => ("Audio", self.settings.audio),
 						MRow::TouchMouse => ("Touchpad as mouse", self.settings.touchpad_mouse),
+						MRow::Watch => ("Only watch", st.watch),
 						MRow::Detail => ("Detailed stats", self.settings.stats_detail),
 						_ => ("Microphone", st.mic),
 					};

@@ -71,6 +71,8 @@ pub(crate) enum DialogKind {
 	HostTools {
 		session: bool,
 		blocked: bool,
+		/// The devices that watch the shared stream: (session id, blocked), one row each after Disconnect.
+		watching: Vec<(u64, bool)>,
 	},
 	/// Keep a host seen on the network.
 	SaveHost {
@@ -170,13 +172,19 @@ impl Dialog {
 		d
 	}
 
-	/// Hosting: the connected device (message, block, disconnect) and a new one-time password.
-	pub fn host_tools(l: Language, peer: Option<&str>, blocked: bool) -> Dialog {
+	/// Hosting: the connected device (message, block, disconnect), the devices watching its stream (give or take
+	/// each one's controls) and a new one-time password.
+	pub fn host_tools(l: Language, peer: Option<&str>, blocked: bool, watching: &[crate::types::HostWatcher]) -> Dialog {
+		let watcher_rows: Vec<String> = watching
+			.iter()
+			.map(|w| format!("{} \u{00b7} {}", w.peer, tr(l, if w.blocked { "Give the controls back" } else { "Block its controls" })))
+			.collect();
 		let mut rows: Vec<(&str, Btn)> = Vec::new();
 		if peer.is_some() {
 			rows.push((tr(l, "Send a message"), Btn::Neutral));
 			rows.push((tr(l, if blocked { "Give the controls back" } else { "Block its controls" }), Btn::Neutral));
 			rows.push((tr(l, "Disconnect"), Btn::Danger));
+			rows.extend(watcher_rows.iter().map(|r| (r.as_str(), Btn::Neutral)));
 		}
 		rows.push((tr(l, "New one-time password"), Btn::Neutral));
 		let title = match peer {
@@ -184,7 +192,8 @@ impl Dialog {
 			None => tr(l, "Hosting").to_string(),
 		};
 		let body = if peer.is_some() { tr(l, "Connected to this PS5") } else { tr(l, "Nobody is connected.") };
-		Dialog::new(DialogKind::HostTools { session: peer.is_some(), blocked }, &title, body, &rows)
+		let watching = if peer.is_some() { watching.iter().map(|w| (w.id, w.blocked)).collect() } else { Vec::new() };
+		Dialog::new(DialogKind::HostTools { session: peer.is_some(), blocked, watching }, &title, body, &rows)
 	}
 
 	/// A host seen on the network: what is known of it, and Save.
@@ -599,8 +608,12 @@ impl Ui {
 				kb.max_len = 500;
 				self.modal = Some(Modal::Keyboard(kb));
 			}
-			(DialogKind::HostTools { session: true, blocked }, 1) => self.act(Action::HostBlock(!blocked)),
+			(DialogKind::HostTools { session: true, blocked, .. }, 1) => self.act(Action::HostBlock(!blocked)),
 			(DialogKind::HostTools { session: true, .. }, 2) => self.act(Action::HostKick),
+			(DialogKind::HostTools { session: true, watching, .. }, i) if (3..3 + watching.len()).contains(&i) => {
+				let (id, blocked) = watching[i - 3];
+				self.act(Action::HostBlockSession { id, blocked: !blocked });
+			}
 			(DialogKind::HostTools { .. }, _) => self.act(Action::HostNewPassword),
 			(DialogKind::HostIcon { id }, i) => {
 				let name = self.app.saved.iter().find(|h| h.id == id).map(|h| h.name.clone()).unwrap_or_default();

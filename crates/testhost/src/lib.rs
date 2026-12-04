@@ -368,6 +368,8 @@ pub struct LogInput {
 	pub releases: Arc<AtomicU32>,
 	pub feedback: Arc<Mutex<Vec<Feedback>>>,
 	pub print: bool,
+	/// Take input from sessions that watch a shared stream too ([`InputSink::players`]).
+	pub players: bool,
 }
 
 impl LogInput {
@@ -398,5 +400,9 @@ impl InputSink for LogInput {
 			println!("input: release all");
 		}
 		self.releases.fetch_add(1, Ordering::SeqCst);
+	}
+
+	fn players(&self) -> bool {
+		self.players
 	}
 }

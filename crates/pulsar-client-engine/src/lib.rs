@@ -50,11 +50,79 @@ pub use pulsar_core::audio::{AudioQuality, ChannelLayout};
 pub use pulsar_core::input::{button, GamepadKind, GamepadState};
 pub use pulsar_rtp::Codec;
 
+/// The input path to the host with its "Only watch" switch: while it is on nothing goes out, and turning it on
+/// first lets go of what was held down (keys, mouse buttons, pads), so nothing stays pressed on the host. Turning it
+/// off sends each pad's latest state at once, so a button held through the switch reaches the host without waiting
+/// for a change.
+struct InputGate {
+	tx: mpsc::UnboundedSender<InputEvent>,
+	watch: std::sync::atomic::AtomicBool,
+	/// Also the lock that keeps a send and a switch apart.
+	state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+	held: pulsar_core::input::held::HeldInput,
+	/// While watching: each pad's latest state (`GamepadSlot` / `Ds5Input` by slot; the legacy `Gamepad` as
+	/// `None`), sent when watching ends.
+	pads: std::collections::BTreeMap<Option<u8>, InputEvent>,
+}
+
+impl InputGate {
+	fn new(tx: mpsc::UnboundedSender<InputEvent>, watch: bool) -> Self {
+		Self { tx, watch: std::sync::atomic::AtomicBool::new(watch), state: Mutex::new(GateState::default()) }
+	}
+
+	fn send(&self, event: InputEvent) {
+		let mut st = self.state.lock().unwrap();
+		if self.watch.load(std::sync::atomic::Ordering::SeqCst) {
+			match event {
+				InputEvent::GamepadSlot { slot, .. } | InputEvent::Ds5Input { slot, .. } => {
+					st.pads.insert(Some(slot), event);
+				}
+				InputEvent::Gamepad(_) => {
+					st.pads.insert(None, event);
+				}
+				InputEvent::GamepadDisconnect { slot } => {
+					st.pads.remove(&Some(slot));
+				}
+				_ => {}
+			}
+			return;
+		}
+		st.held.observe(&event);
+		let _ = self.tx.send(event);
+	}
+
+	fn set_watch(&self, on: bool) {
+		let mut st = self.state.lock().unwrap();
+		if self.watch.swap(on, std::sync::atomic::Ordering::SeqCst) == on {
+			return;
+		}
+		if on {
+			st.pads.clear();
+			for ev in st.held.release() {
+				let _ = self.tx.send(ev);
+			}
+		} else {
+			for ev in std::mem::take(&mut st.pads).into_values() {
+				st.held.observe(&ev);
+				let _ = self.tx.send(ev);
+			}
+		}
+	}
+
+	fn watching(&self) -> bool {
+		self.watch.load(std::sync::atomic::Ordering::SeqCst)
+	}
+}
+
 /// A running session with a host.
 pub struct Client {
 	info: SessionInfo,
 	cmds: mpsc::UnboundedSender<engine::Cmd>,
-	input: mpsc::UnboundedSender<InputEvent>,
+	input: InputGate,
 	sender: SessionSender,
 	stats: Arc<Mutex<Stats>>,
 	task: Option<tokio::task::JoinHandle<()>>,
@@ -66,8 +134,9 @@ impl Client {
 	/// (`ClientEvent::Ended` is the last thing a sink sees). Must be called inside a tokio
 	/// runtime; the session lives on that runtime.
 	pub async fn connect(config: &ClientConfig, params: ConnectParams, sink: Box<dyn MediaSink>) -> Result<Client, ClientError> {
+		let watch = params.watch_only;
 		let c = engine::connect(config, params, sink).await?;
-		Ok(Client { info: c.info, cmds: c.cmds, input: c.input, sender: c.sender, stats: c.stats, task: Some(c.task) })
+		Ok(Client { info: c.info, cmds: c.cmds, input: InputGate::new(c.input, watch), sender: c.sender, stats: c.stats, task: Some(c.task) })
 	}
 
 	/// The session as it was set up (codec, host capabilities, host key, …).
@@ -90,8 +159,22 @@ impl Client {
 	///
 	/// Send only what the host advertises (`info().host_caps.features`): mouse buttons 3 / 4
 	/// need `mouse_x`, `Ds5Input` needs `ds5`, pen / touch / pinch / gesture their feature.
+	///
+	/// Dropped while "Only watch" is on ([`set_watch_only`](Self::set_watch_only)).
 	pub fn send_input(&self, event: InputEvent) {
-		let _ = self.input.send(event);
+		self.input.send(event);
+	}
+
+	/// "Only watch" on (this session sends the host no input; what was held down is let go first: key and button
+	/// ups, pads at rest) or off (each pad's latest state, a DualSense report too, goes out at once). A DualSense
+	/// report (`InputEvent::Ds5Input`) is not released by itself: send one at rest before turning this on.
+	pub fn set_watch_only(&self, on: bool) {
+		self.input.set_watch(on);
+	}
+
+	/// Whether "Only watch" is on.
+	pub fn watch_only(&self) -> bool {
+		self.input.watching()
 	}
 
 	/// Queue a pad's state (`slot` 0-based, up to 4 pads). `kind` is the physical pad's family.
@@ -149,6 +232,75 @@ impl Drop for Client {
 	fn drop(&mut self) {
 		// A dropped client still says goodbye; the task ends on its own.
 		let _ = self.cmds.send(engine::Cmd::Stop);
+	}
+}
+
+#[cfg(test)]
+mod watch {
+	use super::*;
+	use pulsar_core::input::GamepadKind;
+
+	#[test]
+	fn only_watch_drops_input_and_releases_what_was_held() {
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let gate = InputGate::new(tx, false);
+		let mut pad = GamepadState::default();
+		pad.set(button::A, true);
+		gate.send(InputEvent::Key { code: 30, down: true });
+		gate.send(InputEvent::PointerButton { button: 0, down: true });
+		gate.send(InputEvent::GamepadSlot { slot: 0, kind: GamepadKind::Ds5, target: Default::default(), state: pad });
+		for _ in 0..3 {
+			rx.try_recv().unwrap();
+		}
+		gate.set_watch(true);
+		let released: Vec<InputEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+		assert!(released.contains(&InputEvent::Key { code: 30, down: false }), "{released:?}");
+		assert!(released.contains(&InputEvent::PointerButton { button: 0, down: false }), "{released:?}");
+		assert!(released.iter().any(|e| matches!(e, InputEvent::GamepadSlot { slot: 0, state, .. } if *state == GamepadState::default())));
+		// While watching nothing goes; a second "on" sends nothing again.
+		gate.send(InputEvent::Key { code: 31, down: true });
+		gate.set_watch(true);
+		assert!(rx.try_recv().is_err());
+		// Off: input flows again.
+		gate.set_watch(false);
+		assert!(rx.try_recv().is_err(), "no pad state was seen while watching");
+		gate.send(InputEvent::Key { code: 32, down: true });
+		assert_eq!(rx.try_recv().unwrap(), InputEvent::Key { code: 32, down: true });
+	}
+
+	#[test]
+	fn watching_ends_with_each_pads_latest_state() {
+		use pulsar_core::input::ds5::wire::Ds5Report;
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let gate = InputGate::new(tx, true);
+		let mut pad = GamepadState::default();
+		pad.set(button::A, true);
+		let slot = |state| InputEvent::GamepadSlot { slot: 1, kind: GamepadKind::Ds5, target: Default::default(), state };
+		gate.send(slot(GamepadState::default()));
+		gate.send(slot(pad));
+		let mut report = [0u8; 63];
+		report[7] = 0x28;
+		gate.send(InputEvent::Ds5Input { slot: 0, report: Ds5Report(report) });
+		gate.send(InputEvent::GamepadSlot { slot: 2, kind: GamepadKind::Ds5, target: Default::default(), state: pad });
+		gate.send(InputEvent::GamepadDisconnect { slot: 2 });
+		gate.send(InputEvent::Key { code: 30, down: true });
+		assert!(rx.try_recv().is_err());
+		gate.set_watch(false);
+		let sent: Vec<InputEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+		assert_eq!(sent, vec![InputEvent::Ds5Input { slot: 0, report: Ds5Report(report) }, slot(pad)]);
+		// What went out counts as held: watching again releases it.
+		gate.set_watch(true);
+		let released: Vec<InputEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+		assert_eq!(released, vec![slot(GamepadState::default())]);
+	}
+
+	#[test]
+	fn a_session_can_start_watching() {
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let gate = InputGate::new(tx, true);
+		gate.send(InputEvent::Key { code: 30, down: true });
+		assert!(rx.try_recv().is_err());
+		assert!(gate.watching());
 	}
 }
 

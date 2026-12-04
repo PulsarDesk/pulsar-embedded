@@ -62,6 +62,10 @@ pub(crate) enum Row {
 	HostPassword,
 	/// The one-time password on / off.
 	HostOneTime,
+	/// New connections start without control.
+	HostStartViewOnly,
+	/// Only watch when I connect.
+	WatchOnly,
 	HostTotp,
 	HostPaired,
 	Relay,
@@ -120,6 +124,7 @@ const TABS: [(&str, &[Row]); 7] = [
 			Row::HostOneTime,
 			Row::HostTotp,
 			Row::HostPaired,
+			Row::HostStartViewOnly,
 			Row::HostMaxMbps,
 			Row::HostAudio,
 		],
@@ -149,6 +154,7 @@ const TABS: [(&str, &[Row]); 7] = [
 			Row::Ds5Degrade,
 			Row::TouchpadMouse,
 			Row::MouseSpeed,
+			Row::WatchOnly,
 		],
 	),
 	("Updates", &[Row::UpdateCheck, Row::UpdateAuto, Row::UpdateNow]),
@@ -257,6 +263,8 @@ pub(crate) fn kind(row: Row) -> Kind {
 		| Row::HostAutostart
 		| Row::HostUnattended
 		| Row::HostOneTime
+		| Row::HostStartViewOnly
+		| Row::WatchOnly
 		| Row::UpdateAuto
 		| Row::PortMapping
 		| Row::LocalRelay
@@ -322,6 +330,8 @@ pub(crate) fn label(row: Row) -> &'static str {
 		Row::HostUnattended => "Unattended access",
 		Row::HostPassword => "Password",
 		Row::HostOneTime => "One-time password",
+		Row::HostStartViewOnly => "Start new connections without control",
+		Row::WatchOnly => "Only watch when I connect",
 		Row::HostTotp => "Two-factor code",
 		Row::HostPaired => "Paired devices",
 		Row::Relay => "Relay",
@@ -382,6 +392,8 @@ fn help(row: Row) -> &'static str {
 		Row::HostUnattended => "Let devices connect without a password and without approval on this PS5. Turn it on only if you trust everyone who knows the ID.",
 		Row::HostPassword => "A fixed password for connecting to this PS5. Without one, a new one-time password is shown each time you host.",
 		Row::HostOneTime => "A new password shown on this PS5 for each connection. It can be turned off when a fixed password is set; it is not used with unattended access.",
+		Row::HostStartViewOnly => "Someone who connects can only watch until you allow control: Options on the hosting card, then Give the controls back.",
+		Row::WatchOnly => "Your controller, keyboard and mouse don\u{2019}t reach the other device until you turn Only watch off in the stream menu\u{2019}s settings.",
 		Row::HostTotp => "Every device that connects must also enter the code of an authenticator app on your phone, paired devices too. A device you allow on this PS5 is not asked.",
 		Row::HostPaired => "Devices that paired with this PS5 connect without a password and without approval. A device pairs from its own Pulsar, after it connected once with the password. Cross lists them, to forget one or all.",
 		Row::RelaySignIn => "Only for a relay that asks for a password (and perhaps a two-factor code); Pulsar\u{2019}s own does not. You sign in once: the relay gives this PS5 a key that is kept instead of the password.",
@@ -471,6 +483,8 @@ impl Ui {
 			SettingChange::HostAutostart(v) => st.host_autostart = *v,
 			SettingChange::HostUnattended(v) => st.host_unattended = *v,
 			SettingChange::HostOneTime(v) => st.host_one_time = *v,
+			SettingChange::HostStartViewOnly(v) => st.host_start_view_only = *v,
+			SettingChange::WatchOnly(v) => st.watch_only = *v,
 			SettingChange::HostPassword(v) => st.host_password = v.clone(),
 			SettingChange::Relay(v) => st.relay = v.clone(),
 			SettingChange::HostTotpOff => st.host_totp = false,
@@ -637,6 +651,8 @@ impl Ui {
 			Row::HostUnattended => self.settings.host_unattended,
 			// Not used with unattended access.
 			Row::HostOneTime => self.settings.host_one_time && !self.settings.host_unattended,
+			Row::HostStartViewOnly => self.settings.host_start_view_only,
+			Row::WatchOnly => self.settings.watch_only,
 			_ => false,
 		}
 	}
@@ -667,6 +683,8 @@ impl Ui {
 			Row::HostAutostart => SettingChange::HostAutostart(on),
 			Row::HostUnattended => SettingChange::HostUnattended(on),
 			Row::HostOneTime => SettingChange::HostOneTime(on),
+			Row::HostStartViewOnly => SettingChange::HostStartViewOnly(on),
+			Row::WatchOnly => SettingChange::WatchOnly(on),
 			_ => return,
 		};
 		self.apply_setting(ch);

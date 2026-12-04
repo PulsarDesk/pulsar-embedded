@@ -151,6 +151,7 @@ fn turkish_walkthrough() {
 				view_only: true,
 				blocked: false,
 				watchers: 0,
+				watching: Vec::new(),
 			});
 		}
 	});

@@ -107,6 +107,16 @@ struct Owner {
 	kick: Arc<Notify>,
 }
 
+/// An accepted session as [`Host`]'s calls reach it.
+pub(crate) struct Link {
+	pub out: tokio::sync::mpsc::Sender<pulsar_core::service::DataMsg>,
+	/// Its controls are blocked: its input is dropped.
+	pub blocked: Arc<std::sync::atomic::AtomicBool>,
+	/// The wake details it may have (`session::sends_wake_info`): held back while it is blocked, sent when it is
+	/// given the controls.
+	pub wake: Option<pulsar_core::service::DataMsg>,
+}
+
 /// State shared by every session of a host.
 pub(crate) struct HostShared {
 	/// Sent to each client with its first stream: who this host is.
@@ -136,7 +146,7 @@ pub(crate) struct HostShared {
 	pub watchers: Mutex<HashMap<u64, Watcher>>,
 	/// Every accepted session's side channel and its "control blocked" switch (see [`Host::say`],
 	/// [`Host::set_blocked`]).
-	pub links: Mutex<HashMap<u64, (tokio::sync::mpsc::Sender<pulsar_core::service::DataMsg>, Arc<std::sync::atomic::AtomicBool>)>>,
+	pub links: Mutex<HashMap<u64, Link>>,
 	pub drop_filter: Option<DropFilter>,
 	pub counters: Arc<StreamCounters>,
 	/// `paired_devices.json` next to `config.json`; `None` for an in-memory config (no pairing).
@@ -145,6 +155,9 @@ pub(crate) struct HostShared {
 	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
 	/// Player numbers in use: the session that has each (see `session::player_for`).
 	pub players: Mutex<[Option<u64>; crate::backend::MAX_PLAYERS]>,
+	/// `Config::start_view_only`: a new session starts with its controls blocked until the host's user gives them
+	/// ([`Host::set_blocked`]). See [`Host::set_start_view_only`].
+	pub start_view_only: std::sync::atomic::AtomicBool,
 }
 
 /// How long a let-in device may connect again without the password (a reconnect after a drop, a
@@ -306,6 +319,7 @@ impl Host {
 			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
 			preauth: Mutex::new(HashMap::new()),
 			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),
+			start_view_only: std::sync::atomic::AtomicBool::new(core.start_view_only),
 		});
 		events(HostEvent::Listening { port });
 		events(HostEvent::OneTimePassword(shared.gate.otp()));
@@ -502,16 +516,43 @@ impl Host {
 
 	/// A side-channel message to one client (a chat line, clipboard text).
 	pub fn say(&self, session: u64, msg: pulsar_core::service::DataMsg) {
-		if let Some((out, _)) = self.shared.links.lock().unwrap().get(&session) {
-			let _ = out.try_send(msg);
+		if let Some(link) = self.shared.links.lock().unwrap().get(&session) {
+			let _ = link.out.try_send(msg);
 		}
 	}
 
-	/// Take the controls away from one client (it keeps watching) or give them back.
+	/// Take the controls away from one client (it keeps watching) or give them back. Taking them releases what it
+	/// holds down (keys, buttons, pads), so nothing stays pressed on this host; giving them sends the wake details
+	/// a trusted session may have (held back while it had no control). A session that watches a shared stream
+	/// plays on devices of its own once it has the controls (with a sink that takes several players).
 	pub fn set_blocked(&self, session: u64, blocked: bool) {
-		if let Some((_, b)) = self.shared.links.lock().unwrap().get(&session) {
-			b.store(blocked, std::sync::atomic::Ordering::SeqCst);
+		use std::sync::atomic::Ordering;
+		let Some((flag, out, wake)) =
+			self.shared.links.lock().unwrap().get(&session).map(|l| (l.blocked.clone(), l.out.clone(), l.wake.clone()))
+		else {
+			return;
+		};
+		let player = self.shared.players.lock().unwrap().iter().position(|p| *p == Some(session));
+		// Under the input lock: the session's input handler checks the flag under it too, so no event slips in after
+		// the release.
+		let mut input = self.shared.input.lock().unwrap();
+		let was = flag.swap(blocked, Ordering::SeqCst);
+		if blocked && !was {
+			if let Some(p) = player {
+				input.release_player(p as u8);
+			}
 		}
+		drop(input);
+		if !blocked && was {
+			if let Some(msg) = wake {
+				let _ = out.try_send(msg);
+			}
+		}
+	}
+
+	/// "Start new connections without control" (`Config::start_view_only`) for the sessions let in from now on.
+	pub fn set_start_view_only(&self, on: bool) {
+		self.shared.start_view_only.store(on, std::sync::atomic::Ordering::SeqCst);
 	}
 
 	/// Disconnect every client.

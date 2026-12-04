@@ -23,6 +23,20 @@ Public summary. The detailed work log (with test machines and addresses) is kept
 
 See the README's "Known limitations".
 
+## 2026-12-04: watch-only sessions (desktop issue #19; untested on the console)
+
+- Host: Settings › Hosting › "Start new connections without control" (`Config::start_view_only` in `config.json`,
+  live through `Host::set_start_view_only`): a new session starts with its controls blocked (`PeerInfo::blocked`;
+  input dropped, no player number, so no virtual pad opens). The hosting card's Options › "Give the controls back"
+  gives them (`Host::set_blocked`); blocking releases that player's devices. Each device watching a shared stream
+  has a row of its own there too (`HostSession::watching`, `Action::HostBlockSession`); given the controls it plays
+  on devices of its own. Wake details (`WakeInfo`) wait until a session has the controls.
+- Client: Settings › Controller › "Only watch when I connect" (`ConnectParams::watch_only`) and the stream menu's
+  Settings page "Only watch" for the menu's screen (`Client::set_watch_only`; turning it on sends key / button ups
+  and pads at rest through pulsar-core's `HeldInput`; turning it off sends each pad's latest state, DualSense
+  reports included, at once).
+- Verified: engine unit tests and `testhost` end-to-end tests, the workspace tests; not run on a PS5.
+
 ## 2026-12-02: wake from rest mode (untested on the console)
 
 `ps5/host/src/wake.rs`: automatic Remote Play registration at payload start (`wake.json`), sent to trusted clients

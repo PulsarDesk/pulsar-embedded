@@ -275,15 +275,23 @@ impl HostManager {
 				}
 				HostEvent::SessionStarted { peer, .. } => {
 					let name = if peer.name.is_empty() { peer.peer.clone() } else { peer.name.clone() };
-					notify(&format!("Pulsar: {name} connected{}", if peer.view_only { " (view only)" } else { "" }));
-					let entry = (peer.session, HostSession { peer: name, view_only: peer.view_only, ..HostSession::default() });
+					let how = if peer.view_only {
+						" (view only)"
+					} else if peer.blocked {
+						" (no control: Options to give it)"
+					} else {
+						""
+					};
+					notify(&format!("Pulsar: {name} connected{how}"));
+					// `blocked`: "Start new connections without control"; the host tools give the controls.
+					let entry = (peer.session, HostSession { peer: name, view_only: peer.view_only, blocked: peer.blocked, ..HostSession::default() });
 					if st.session.is_some() {
 						st.others.push(entry);
 					} else {
 						st.session = Some(entry);
 						st.chat.clear();
 						st.received.clear();
-						st.blocked = false;
+						st.blocked = peer.blocked;
 					}
 				}
 				HostEvent::PeerName { session, name } => {
@@ -303,6 +311,7 @@ impl HostManager {
 					if st.session.as_ref().is_some_and(|(id, _)| *id == session) {
 						// The first watcher (if any) is the one shown now; it gets the stream when it asks again.
 						st.session = if st.others.is_empty() { None } else { Some(st.others.remove(0)) };
+						st.blocked = st.session.as_ref().is_some_and(|(_, s)| s.blocked);
 					} else {
 						st.others.retain(|(id, _)| *id != session);
 					}
@@ -478,7 +487,15 @@ impl HostControl for HostManager {
 			id: st.id.map(|id| format!("{id:09}")),
 			name: st.name.clone(),
 			relay_ok: st.relay_ok,
-			session: st.session.as_ref().map(|(_, s)| HostSession { watchers: st.others.len() as u32, ..s.clone() }),
+			session: st.session.as_ref().map(|(_, s)| HostSession {
+				watchers: st.others.len() as u32,
+				watching: st
+					.others
+					.iter()
+					.map(|(id, o)| pulsar_console_ui::HostWatcher { id: *id, peer: o.peer.clone(), blocked: o.blocked })
+					.collect(),
+				..s.clone()
+			}),
 			otp: (!st.otp.is_empty()).then(|| st.otp.clone()),
 			incoming: st.incoming.as_ref().map(|(peer, _, _)| peer.clone()),
 			incoming_pair: st.incoming.as_ref().is_some_and(|(_, pair, _)| *pair),
@@ -559,6 +576,20 @@ impl HostControl for HostManager {
 
 	fn one_time(&self) -> bool {
 		HostConfig::load(DIR).options.one_time_password
+	}
+
+	fn start_view_only(&self) -> bool {
+		HostConfig::load(DIR).core.start_view_only
+	}
+
+	fn set_start_view_only(&self, on: bool) {
+		let mut config = HostConfig::load(DIR);
+		config.core.start_view_only = on;
+		let _ = config.save();
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			host.set_start_view_only(on);
+		}
+		log!("access: new connections start {}", if on { "without control" } else { "with control" });
 	}
 
 	fn set_one_time(&self, on: bool) {
@@ -644,6 +675,21 @@ impl HostControl for HostManager {
 			log!("hosting: controls {}", if blocked { "blocked" } else { "given back" });
 		}
 		st.blocked = blocked;
+	}
+
+	fn set_session_blocked(&self, id: u64, blocked: bool) {
+		let mut st = self.status.lock().unwrap();
+		let all = &mut *st;
+		let Some((_, s)) = all.session.iter_mut().chain(all.others.iter_mut()).find(|(sid, _)| *sid == id) else { return };
+		if let Some(host) = self.host.lock().unwrap().as_ref() {
+			// A watcher given the controls plays on devices of its own (the engine seats it at its first input).
+			host.set_blocked(id, blocked);
+			s.blocked = blocked;
+			log!("hosting: controls of {} {}", s.peer, if blocked { "blocked" } else { "given" });
+		}
+		if all.session.as_ref().is_some_and(|(sid, _)| *sid == id) {
+			all.blocked = blocked;
+		}
 	}
 
 	fn send_chat(&self, text: &str) {

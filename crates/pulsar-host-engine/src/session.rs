@@ -164,6 +164,8 @@ struct Ctx {
 	/// How to wake this host from rest (MAC, credential), for a trusted session only ([`sends_wake_info`]). Sent
 	/// at each stream start: a client still busy with its connect handshake would drop it earlier.
 	wake: Option<(String, u64)>,
+	/// Its controls are blocked ([`crate::Host::set_blocked`]): no wake details then.
+	blocked: Arc<AtomicBool>,
 	pubkey: Option<[u8; 32]>,
 	out: mpsc::Sender<DataMsg>,
 	sender: SessionSender,
@@ -605,7 +607,7 @@ impl Streams {
 		if actual.hdr {
 			ctx.say(DataMsg::HdrMeta { sdr_white_nits: 203, peak_nits: 1000 });
 		}
-		if let Some((mac, credential)) = &ctx.wake {
+		if let Some((mac, credential)) = ctx.wake.as_ref().filter(|_| !ctx.blocked.load(Ordering::SeqCst)) {
 			ctx.say(DataMsg::WakeInfo { mac: mac.clone(), credential: *credential, port: pulsar_core::wake::PS5_DDP_PORT });
 		}
 		if host.options.relative_mouse {
@@ -851,12 +853,16 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		}
 	};
 	let relayed = !matches!(session.live_transport().await, Transport::Direct);
+	// "Start new connections without control": its controls start blocked until the host's user gives them
+	// (`Host::set_blocked`). The session is otherwise what the gate let in (wake details, files, pairing).
+	let blocked_at_start = !view_only && host.start_view_only.load(Ordering::SeqCst);
 	let info = PeerInfo {
 		session: sid,
 		peer: peer.clone(),
 		name: String::new(),
 		transport: if relayed { "relay" } else { "direct" },
 		view_only,
+		blocked: blocked_at_start,
 	};
 	tracing::info!(%peer, ?via, view_only, transport = info.transport, "client connected");
 	// A watcher proved nothing: it gives no grace to the next connect.
@@ -878,11 +884,17 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let kick = Arc::new(Notify::new());
 	host.sessions.lock().unwrap().insert(sid, kick.clone());
 	let (out_tx, out_rx) = mpsc::channel::<DataMsg>(256);
-	let blocked = Arc::new(AtomicBool::new(false));
-	host.links.lock().unwrap().insert(sid, (out_tx.clone(), blocked.clone()));
+	let blocked = Arc::new(AtomicBool::new(blocked_at_start));
+	let wake_msg = wake.as_ref().map(|(mac, credential)| DataMsg::WakeInfo {
+		mac: mac.clone(),
+		credential: *credential,
+		port: pulsar_core::wake::PS5_DDP_PORT,
+	});
+	host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), blocked: blocked.clone(), wake: wake_msg });
 	let ctx = Arc::new(Ctx {
 		sid,
 		wake,
+		blocked: blocked.clone(),
 		pubkey,
 		out: out_tx,
 		sender: session.sender(),
@@ -990,7 +1002,12 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 					return;
 				}
 				if let Some(p) = player_for(&host, &ctx) {
-					host.input.lock().unwrap().handle_from(p, &ev);
+					let mut input = host.input.lock().unwrap();
+					// Blocked meanwhile: `Host::set_blocked` released this player's input under this lock.
+					if blocked.load(Ordering::SeqCst) {
+						return;
+					}
+					input.handle_from(p, &ev);
 				}
 			}
 		};

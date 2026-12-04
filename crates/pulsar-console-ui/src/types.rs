@@ -153,6 +153,9 @@ pub enum Action {
 	Disconnect,
 	/// The controller's microphone to the streamed host, or not (off at every session start).
 	SetMic(bool),
+	/// "Only watch" for the session the stream menu works on: no input goes to its host while on (what was held
+	/// down is let go first). Starts as Settings › Controller › Only watch when I connect.
+	SetWatchOnly(bool),
 	/// Ask the streamed host to pair with this console.
 	PairHost,
 	/// Ask the streamed host to forget this console.
@@ -262,6 +265,8 @@ pub enum Action {
 	HostSendChat(String),
 	/// Hosting: take the connected device's controls away (it keeps watching), or give them back.
 	HostBlock(bool),
+	/// Hosting: the same for a device that watches the shared stream (`HostWatcher::id`).
+	HostBlockSession { id: u64, blocked: bool },
 	/// Hosting: disconnect the connected device.
 	HostKick,
 	/// Hosting: a new one-time password.
@@ -356,6 +361,10 @@ pub enum SettingChange {
 	HostAutostart(bool),
 	HostUnattended(bool),
 	HostOneTime(bool),
+	/// New connections start without control: their input is dropped until it is given in the host tools.
+	HostStartViewOnly(bool),
+	/// A session this console starts sends the host no input until "Only watch" is turned off in the stream menu.
+	WatchOnly(bool),
 	/// `None` clears the password.
 	HostPassword(Option<String>),
 	/// The relay address as typed (`host` or `host:port`); never empty.
@@ -462,6 +471,8 @@ pub struct Settings {
 	/// Index into [`MOUSE_SPEEDS`].
 	pub mouse_speed: u8,
 	pub touchpad_mouse: bool,
+	/// Only watch when I connect: a new session sends its host no input until turned off in the stream menu.
+	pub watch_only: bool,
 	pub screen_adapt: bool,
 	pub stats_detail: bool,
 	pub host_max_mbps: u32,
@@ -488,6 +499,8 @@ pub struct Settings {
 	/// A one-time password is made for each connection (off only with a fixed password; not used with unattended
 	/// access).
 	pub host_one_time: bool,
+	/// Start new connections without control (their input is dropped until it is given in the host tools).
+	pub host_start_view_only: bool,
 	/// Relay address, `host:port`.
 	pub relay: String,
 	/// Devices that connect must also send the code of an authenticator app.
@@ -526,6 +539,7 @@ impl Default for Settings {
 			ds5_degrade: true,
 			mouse_speed: 3,
 			touchpad_mouse: true,
+			watch_only: false,
 			screen_adapt: false,
 			stats_detail: false,
 			host_max_mbps: 0,
@@ -544,6 +558,7 @@ impl Default for Settings {
 			host_unattended: false,
 			host_password: None,
 			host_one_time: true,
+			host_start_view_only: false,
 			relay: String::from("relay.pulsardesk.com:21116"),
 			host_totp: false,
 			relay_signed_in: false,
@@ -568,6 +583,18 @@ pub struct HostSession {
 	pub blocked: bool,
 	/// More devices watching the same stream.
 	pub watchers: u32,
+	/// Those devices, oldest first (each can be given or denied the controls).
+	pub watching: Vec<HostWatcher>,
+}
+
+/// A device that watches the stream another one runs (a shared stream), as the host tools list it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostWatcher {
+	/// The host's session id.
+	pub id: u64,
+	pub peer: String,
+	/// Its controls are blocked (it only watches).
+	pub blocked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -614,6 +641,8 @@ pub struct StreamStats {
 	pub pair: PairStatus,
 	/// The controller's microphone goes to the host.
 	pub mic: bool,
+	/// "Only watch" is on for the session the stream menu works on: its host gets no input.
+	pub watch: bool,
 	/// The host's monitors ("name · w×h") and the one streamed (index into the list).
 	pub displays: Vec<String>,
 	pub display: usize,
