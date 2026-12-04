@@ -34,6 +34,21 @@ const CLASSIC_QUIET: Duration = Duration::from_secs(5);
 const OWNER_EVERY: Duration = Duration::from_millis(100);
 /// How long the owner is watched after the pad was made.
 const OWNER_WATCH: Duration = Duration::from_secs(5);
+/// How far a stick must leave the centre (of ±32767), or a trigger be pulled (of 255), to count as use.
+const STICK_USE: i16 = 12_000;
+const TRIGGER_USE: u8 = 40;
+
+/// Whether a client pad's state is someone using it: a button, a pulled trigger, a stick well off centre or a finger
+/// on the touchpad. A client pad gets its console pad only then (`Players::input`): a pad nobody touches (a second
+/// copy of the same controller, a virtual pad of another program) sends neutral keepalives only, and a console pad
+/// opened for it would take the seat of the controller the player holds, whose input the console then ignores.
+fn in_use(state: &ps5_input::PadState) -> bool {
+	state.buttons != 0
+		|| state.l2 > TRIGGER_USE
+		|| state.r2 > TRIGGER_USE
+		|| [state.lx, state.ly, state.rx, state.ry].iter().any(|v| v.unsigned_abs() > STICK_USE as u16)
+		|| state.touches.iter().any(Option::is_some)
+}
 
 /// One of the console's pad slots: a virtual DualSense and whose pad it is.
 struct Pad {
@@ -225,10 +240,12 @@ impl Ps5Input {
 			return None;
 		};
 		let opened_at = Instant::now();
-		// Player 0's pads are seated in the user in front when the bus is ready (no question); the others' have no
-		// user, and the console asks who plays with them.
-		let seated = match (p, self.mbus.get(), ps5_input::user::foreground().ok().flatten()) {
-			(0, Some(mbus), Some(user)) => match VirtualPad::open_seated(user, mbus) {
+		// Player 0's first pad is seated in the user in front when the bus is ready (no question). The console gives
+		// a user one controller: a second pad seated in the same user would take the seat from the first, so player
+		// 0's other pads and every other player's have no user, and the console asks who plays with them.
+		let first = !self.pads.iter().flatten().any(|pad| pad.player == p);
+		let seated = match (p, first, self.mbus.get(), ps5_input::user::foreground().ok().flatten()) {
+			(0, true, Some(mbus), Some(user)) => match VirtualPad::open_seated(user, mbus) {
 				Ok(pad) => Some(Ok(pad)),
 				Err(e) => {
 					log!("input: pad {slot}: seating failed ({e}); opened without a seat");
@@ -238,13 +255,14 @@ impl Ps5Input {
 			_ => None,
 		};
 		let is_seated = seated.is_some();
-		match seated.unwrap_or_else(|| VirtualPad::open(user_of(p))) {
+		let user = if first { user_of(p) } else { PadUser::Ask };
+		match seated.unwrap_or_else(|| VirtualPad::open(user)) {
 			Ok(device) => {
 				crate::haptics::note_pad(device.handle(), device.user());
 				log!(
 					"input: player {p} pad {slot} on console slot {free} for user {:#x}, {} in {} ms",
 					device.user(),
-					if is_seated { "seated" } else if p == 0 { "not seated" } else { "the console asks who uses it" },
+					if is_seated { "seated" } else if user == PadUser::Foreground { "not seated" } else { "the console asks who uses it" },
 					opened_at.elapsed().as_millis()
 				);
 				let now = Instant::now();
@@ -486,6 +504,11 @@ impl Ps5Input {
 			Action::Pad { slot, state } => {
 				if (slot as usize) < CLIENT_PADS {
 					let mut muted = None;
+					// A pad not opened yet opens on its first real use (`in_use`).
+					let open = self.pad_index(p, slot).is_some();
+					if !open && !in_use(&state) {
+						return;
+					}
 					if let Some(pad) = self.pad(p, slot) {
 						if let Err(e) = pad.device.set_state(&state) {
 							log!("input: player {p} pad {slot} state: {e}");
