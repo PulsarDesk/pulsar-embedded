@@ -22,7 +22,7 @@
 
 <p align="center"><img src=".github/assets/feat-client.png" alt="On the PS5: 4K at 120 fps, HDR10, split screen of up to four computers, FSR upscaling, your DualSense, keyboard and mouse" width="100%"></p>
 
-<p align="center"><img src=".github/assets/feat-host.png" alt="Share the PS5: the console's hardware encoder, game sound, virtual controllers, allow or deny, always encrypted, signed updates" width="100%"></p>
+<p align="center"><img src=".github/assets/feat-host.png" alt="Share the PS5: the console's hardware encoder, game sound, virtual controllers, allow or deny, always encrypted and quantum-safe, signed updates" width="100%"></p>
 
 <table>
 <tr>
