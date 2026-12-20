@@ -407,8 +407,9 @@ impl AudioSource for Ps5Media {
 }
 
 /// L16 for the engine out of the console's PCM: 5 ms packets of big-endian s16 stereo.
-#[derive(Default)]
 struct RawSplit {
+	/// Keeps the console's mix under full scale before the s16 packing clips it.
+	limiter: pulsar_client_engine::pulsar_core::audio::Limiter,
 	/// Converted samples (bytes, big-endian) not handed out yet.
 	pending: std::collections::VecDeque<u8>,
 	pcm: Vec<u8>,
@@ -417,6 +418,17 @@ struct RawSplit {
 
 /// One L16 packet: 240 frames of stereo s16.
 const L16_BYTES: usize = 240 * 4;
+
+impl Default for RawSplit {
+	fn default() -> Self {
+		Self {
+			limiter: pulsar_client_engine::pulsar_core::audio::Limiter::new(2, 48_000),
+			pending: Default::default(),
+			pcm: Vec::new(),
+			logged: false,
+		}
+	}
+}
 
 impl RawSplit {
 	/// Takes one console packet: f32le stereo at 48 kHz. Measured on 13.60: packets of 8192 bytes (1024 frames,
@@ -428,8 +440,9 @@ impl RawSplit {
 			log!("audio: uncompressed packets of {} bytes, read as {}", pcm.len(), if float { "f32" } else { "s16" });
 		}
 		if float {
-			for s in pcm.chunks_exact(4) {
-				let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+			let mut f: Vec<f32> = pcm.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect();
+			self.limiter.process(&mut f);
+			for v in f {
 				let i = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
 				self.pending.extend(i.to_be_bytes());
 			}
