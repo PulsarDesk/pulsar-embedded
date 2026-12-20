@@ -49,7 +49,7 @@ pub struct HostOptions {
 	pub default_height: u32,
 	/// How often the input sink is polled for feedback while a client streams (ms).
 	pub feedback_poll_ms: u64,
-	/// Pace the video path (see `pacer.rs`). Off = every datagram leaves at once.
+	/// Pace the video path (see `pulsar_core::adapt::pacer`). Off = every datagram leaves at once.
 	pub pacing: bool,
 	/// Whether a session starts with parity (15 %) before the client reported any loss:
 	/// `None` = judged per session as the desktop host does (yes when relayed or the peer's

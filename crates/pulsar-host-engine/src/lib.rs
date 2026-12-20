@@ -29,9 +29,6 @@ mod backend;
 mod config;
 pub mod files;
 mod host;
-// Kept as the desktop host has it; its measurement accessors are not all used here.
-#[allow(dead_code)]
-mod pacer;
 pub mod pairing;
 mod session;
 mod stream;

@@ -791,8 +791,8 @@ fn make_on_stats(ctx: Arc<Ctx>, mut policy: FecPolicy) -> Box<dyn FnMut(ClientSt
 		let ratio = policy.on_window(&w);
 		// The pacer learns from it whether its boosted drains are being dropped.
 		let permille = (policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
-		let gen = (ctx.cfg.pace_loss.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
-		ctx.cfg.pace_loss.store(gen << 32 | permille, Ordering::Relaxed);
+		let word = pulsar_core::adapt::pacer::next_loss_word(ctx.cfg.pace_loss.load(Ordering::Relaxed), permille);
+		ctx.cfg.pace_loss.store(word, Ordering::Relaxed);
 		ctx.cfg.fec_milli.store((ratio * 1000.0).round() as u16, Ordering::Relaxed);
 		tracing::debug!(
 			session = ctx.sid,

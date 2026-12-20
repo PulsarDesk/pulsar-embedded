@@ -28,7 +28,7 @@ use pulsar_rtp::{micros_to_90k, Codec, OpusPacketizer, VideoPacketizer};
 use tokio::sync::mpsc;
 
 use crate::backend::{AudioReader, EncoderControl, FrameInfo, FrameReader, RecoveryTag};
-use crate::pacer::{Class, Pacer};
+use pulsar_core::adapt::pacer::{self, Class, Pacer};
 
 /// Retransmit ring depth (video datagrams): the desktop host's `NACK_RING`.
 pub(crate) const NACK_RING: usize = 1024;
@@ -496,7 +496,7 @@ pub(crate) async fn forward_video(
 	let mut fec_xor = media::FecEncoder::new(0);
 	let mut fec_rs = media::RsFecEncoder::new(0.0).with_parity_credit();
 	let mut pacer = Pacer::new(pacing, Instant::now());
-	let mut loss_gen = cfg.pace_loss.load(Ordering::Relaxed) >> 32;
+	let mut loss_gen = pacer::loss_word_gen(cfg.pace_loss.load(Ordering::Relaxed));
 	let mut last_video_at = Instant::now();
 	let mut rs_held = false;
 	let mut send_fail_since: Option<Instant> = None;
@@ -545,9 +545,9 @@ pub(crate) async fn forward_video(
 				let ratio = if mode == FEC_OFF { 0.0 } else { milli as f32 / 1000.0 };
 				pacer.set_target(cfg.target_kbps.load(Ordering::Relaxed), ratio, now);
 				let pl = cfg.pace_loss.load(Ordering::Relaxed);
-				if pl >> 32 != loss_gen {
-					loss_gen = pl >> 32;
-					pacer.on_loss_window((pl & 0xFFFF_FFFF) as f64 / 1000.0);
+				if pacer::loss_word_gen(pl) != loss_gen {
+					loss_gen = pacer::loss_word_gen(pl);
+					pacer.on_loss_window(pacer::loss_word_loss(pl));
 				}
 				pacer.push(Class::Video, media::frame(media::TAG_VIDEO, &rtp), Some(seq), now);
 				// Parity behind every frame / group, queued right behind the packet that
