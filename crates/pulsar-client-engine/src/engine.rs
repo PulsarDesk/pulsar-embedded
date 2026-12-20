@@ -14,12 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pulsar_core::adapt::caps::{auto_cap_kbps, path_cap_kbps};
+use pulsar_core::adapt::hdr::hdr_possible;
 use pulsar_core::adapt::pong::PongMatcher;
+use pulsar_core::adapt::recovery::{flip_recovery, rfi_reach};
 use pulsar_core::adapt::repair::{rtp_timestamp, FrameClock, KeyframePacer, RepairTracker, KF_GAP_MAX, KF_GAP_MAX_FROZEN, REPAIR_SWEEP_MS};
 use pulsar_core::adapt::{self, Controller};
 use pulsar_core::audio::{AudioQuality, AudioRepair, ChannelLayout, Repaired};
 use pulsar_core::proto::{DeviceId, DEFAULT_RELAY_PORT};
-use pulsar_core::service::{self, media, ClientStats, DataMsg, HostAuth, InputEvent, LossRecovery, QualityPref, StreamReq};
+use pulsar_core::service::{self, media, ClientStats, DataMsg, HostAuth, InputEvent, QualityPref, StreamReq};
 use pulsar_core::{ConnError, Identity, Node, RelayCreds, Session, SessionSender, Transport};
 use pulsar_rtp::{parse_audio, Codec, VideoReceiver};
 use tokio::sync::mpsc;
@@ -348,7 +350,7 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 	let host_nack = has(&caps.features, media::FEAT_NACK);
 	let codec = pick_codec(&caps.codecs, p.codec, &p.decode).ok_or(ClientError::NoCodec)?;
 	// Reference-frame invalidation needs the NACK path and a codec with a recovery tag.
-	let rfi = p.rfi && host_nack && has(&caps.features, media::FEAT_RFI) && codec != Codec::Av1;
+	let rfi = p.rfi && host_nack && rfi_reach(has(&caps.features, media::FEAT_RFI), codec.wire());
 
 	// ── The adaptive controller (pulsar-core) ────────────────────────────────────────
 	let auto_rate = p.bitrate_kbps == 0;
@@ -438,7 +440,8 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 		bitrate_kbps: bitrate.max(1),
 		quality: if p.game_mode { QualityPref::Latency } else { QualityPref::Quality },
 		hdr: false,
-		hdr10: p.hdr10 && has(&caps.features, media::FEAT_HDR) && codec != Codec::H264,
+		// This client decodes every 10-bit stream it asks for (`client_ten_bit`).
+		hdr10: p.hdr10 && hdr_possible(has(&caps.features, media::FEAT_HDR), codec.wire(), true),
 		yuv444: false,
 		decode_yuv444: Vec::new(),
 		decode_codecs: vec![codec.wire().to_string()],
@@ -607,7 +610,7 @@ impl Running {
 				new_rx = Some(VideoReceiver::new(codec, rfi && codec != Codec::Av1));
 			}
 		}
-		self.req.hdr10 = r.hdr10 && self.host_hdr && self.codec != Codec::H264;
+		self.req.hdr10 = r.hdr10 && hdr_possible(self.host_hdr, self.codec.wire(), true);
 		new_rx
 	}
 
@@ -981,7 +984,7 @@ impl Running {
 		if let Some(r) = d.recovery {
 			// Kept in the request for hosts that act on it; this client never resumes on a
 			// partial intra refresh, so anything but Normal means "short GOP".
-			let r = if r == LossRecovery::IntraRefresh { LossRecovery::ShortGop } else { r };
+			let r = flip_recovery(r, self.req.rfi, self.codec.wire(), true);
 			if r != self.req.loss_recovery {
 				self.req.loss_recovery = r;
 				changed = true;
