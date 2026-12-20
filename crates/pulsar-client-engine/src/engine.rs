@@ -17,7 +17,7 @@ use pulsar_core::adapt::caps::{auto_cap_kbps, path_cap_kbps};
 use pulsar_core::adapt::pong::PongMatcher;
 use pulsar_core::adapt::repair::{rtp_timestamp, FrameClock, KeyframePacer, RepairTracker, KF_GAP_MAX, KF_GAP_MAX_FROZEN, REPAIR_SWEEP_MS};
 use pulsar_core::adapt::{self, Controller};
-use pulsar_core::audio::{AudioQuality, AudioRepair, ChannelLayout, Repaired};
+use pulsar_core::audio::{AudioRepair, Repaired};
 use pulsar_core::proto::{DeviceId, DEFAULT_RELAY_PORT};
 use pulsar_core::service::{self, media, ClientStats, DataMsg, HostAuth, InputEvent, LossRecovery, QualityPref, StreamReq};
 use pulsar_core::{ConnError, Identity, Node, RelayCreds, Session, SessionSender, Transport};
@@ -564,14 +564,9 @@ async fn forward_input(sender: SessionSender, mut rx: mpsc::UnboundedReceiver<In
 	}
 }
 
-/// The audio quality to ask for: uncompressed (`Raw`) is stereo only and needs a host that advertises it; otherwise
-/// the best Opus (`High`) is asked for instead.
-fn audio_quality_for(asked: AudioQuality, layout: ChannelLayout, host_raw: bool) -> AudioQuality {
-	match asked {
-		AudioQuality::Raw if !host_raw || layout != ChannelLayout::Stereo => AudioQuality::High,
-		q => q,
-	}
-}
+// The audio quality to ask for: uncompressed (`Raw`) is stereo only and needs a host that advertises it; otherwise
+// the best Opus (`High`) is asked for instead (shared with the other clients).
+use pulsar_core::audio::raw_guard as audio_quality_for;
 
 impl Running {
 	fn publish(&mut self) {
@@ -1054,17 +1049,6 @@ mod tests {
 		assert_eq!(pick_codec(&host, Some(Codec::H265), &[Codec::H264]), None, "the client cannot decode it");
 		assert_eq!(pick_codec(&v(&["av1"]), None, &[Codec::H264]), None);
 		assert_eq!(pick_codec(&v(&["hevc", "bogus"]), None, &[]), Some(Codec::H265));
-	}
-
-	#[test]
-	fn uncompressed_audio_is_stereo_from_a_host_that_has_it() {
-		use AudioQuality::*;
-		assert_eq!(audio_quality_for(Raw, ChannelLayout::Stereo, true), Raw);
-		assert_eq!(audio_quality_for(Raw, ChannelLayout::Stereo, false), High);
-		assert_eq!(audio_quality_for(Raw, ChannelLayout::Surround51, true), High, "surround is Opus only");
-		assert_eq!(audio_quality_for(Raw, ChannelLayout::Surround71, true), High);
-		assert_eq!(audio_quality_for(Standard, ChannelLayout::Surround71, true), Standard);
-		assert_eq!(audio_quality_for(High, ChannelLayout::Stereo, false), High);
 	}
 
 	#[tokio::test]
