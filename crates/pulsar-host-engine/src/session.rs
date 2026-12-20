@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pulsar_core::adapt::fec_policy::{self, FecPolicy, FecWindow};
+use pulsar_core::adapt::fec_policy::{self, FecPolicy, HostFecControl};
 use pulsar_core::audio::AudioQuality;
 use pulsar_core::service::media::{self, MediaSendStats};
 use pulsar_core::service::{self, ClientStats, DataHandlers, DataMsg, DisplayInfo, StreamCaps, StreamReq};
@@ -764,36 +764,18 @@ async fn manage_streams(host: Arc<HostShared>, ctx: Arc<Ctx>, mut requests: mpsc
 
 /// The client's stats window → the parity ratio and the pacer's loss signal (the desktop
 /// host's `on_stats`).
-fn make_on_stats(ctx: Arc<Ctx>, mut policy: FecPolicy) -> Box<dyn FnMut(ClientStats) + Send> {
-	let mut sent_prev = ctx.sent.snapshot();
-	let mut at_prev = Instant::now();
-	ctx.cfg.fec_milli.store((policy.ratio() * 1000.0).round() as u16, Ordering::Relaxed);
+fn make_on_stats(ctx: Arc<Ctx>, policy: FecPolicy) -> Box<dyn FnMut(ClientStats) + Send> {
+	let mut control = HostFecControl::new(policy, &ctx.sent, Instant::now());
+	ctx.cfg.fec_milli.store(fec_policy::ratio_milli(control.policy().ratio()), Ordering::Relaxed);
 	Box::new(move |cs: ClientStats| {
-		let now = Instant::now();
-		let sent_now = ctx.sent.snapshot();
-		let sent = sent_now.since(&sent_prev);
-		let window_ms = now.duration_since(at_prev).as_millis().min(u32::MAX as u128) as u32;
-		(sent_prev, at_prev) = (sent_now, now);
-		let w = FecWindow {
-			loss: cs.loss,
-			nack_ok: cs.nack_ok,
-			fec_ok: cs.fec_ok,
-			sent_pkts: sent.video_pkts,
-			window_ms,
-			kbps: cs.kbps,
-			fps: fec_policy::point_label_fps(&cs.point),
-			rtt_ms: cs.rtt_ms,
-			video_bytes: sent.video_bytes,
-			parity_pkts: sent.parity_pkts,
-			parity_bytes: sent.parity_bytes,
-			rtx_bytes: sent.rtx_bytes,
-		};
-		let ratio = policy.on_window(&w);
+		let step = control.on_stats(&cs, &ctx.sent, Instant::now());
+		let (sent, ratio) = (step.sent, step.ratio);
+		let policy = control.policy();
 		// The pacer learns from it whether its boosted drains are being dropped.
-		let permille = (policy.last_raw_loss() * 1000.0).round().clamp(0.0, 1000.0) as u64;
-		let gen = (ctx.cfg.pace_loss.load(Ordering::Relaxed) >> 32).wrapping_add(1) & 0xFFFF_FFFF;
-		ctx.cfg.pace_loss.store(gen << 32 | permille, Ordering::Relaxed);
-		ctx.cfg.fec_milli.store((ratio * 1000.0).round() as u16, Ordering::Relaxed);
+		let word =
+			pulsar_core::adapt::pacer::next_loss_word(ctx.cfg.pace_loss.load(Ordering::Relaxed), step.raw_loss_permille);
+		ctx.cfg.pace_loss.store(word, Ordering::Relaxed);
+		ctx.cfg.fec_milli.store(step.ratio_milli, Ordering::Relaxed);
 		tracing::debug!(
 			session = ctx.sid,
 			loss_pct = cs.loss * 100.0,
@@ -911,8 +893,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	});
 	// A session that crosses the internet starts WITH parity: its first losses would
 	// otherwise cost a keyframe before the first stats window could turn parity on.
-	let lan_peer = peer_ip.is_some_and(fec_policy::is_lan_ip);
-	let policy = FecPolicy::new(host.options.fec_from_start.unwrap_or(relayed || !lan_peer));
+	let policy = FecPolicy::new(host.options.fec_from_start.unwrap_or(fec_policy::starts_on_wan(relayed, peer_ip)));
 
 	let (req_tx, req_rx) = mpsc::unbounded_channel::<StreamReq>();
 	let manager = tokio::spawn(manage_streams(host.clone(), ctx.clone(), req_rx));
