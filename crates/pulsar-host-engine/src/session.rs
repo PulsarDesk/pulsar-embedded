@@ -864,7 +864,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			return Err("its pairing was removed");
 		}
 		if !host.enter(sid, graced, via, &judged) {
-			return Err("the access settings changed");
+			return Err("its access ended meanwhile");
 		}
 		let inherited = by_user || (unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k)));
 		if let Some(k) = pubkey.filter(|_| !unasked && !view_only) {

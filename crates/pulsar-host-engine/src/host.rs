@@ -205,8 +205,11 @@ impl Access {
 	}
 
 	/// Session `sid` was let in by `via`: from now on it gives its device `key` a grace. False when the settings
-	/// changed while it was being let in and what let it in no longer counts.
+	/// changed while it was being let in and what let it in no longer counts, or its grace ended meanwhile.
 	fn enter(&mut self, sid: u64, key: Option<[u8; 32]>, via: AuthVia, judged: &Judged) -> bool {
+		if via == AuthVia::PreAuth && !key.is_some_and(|k| self.graces.contains_key(&k)) {
+			return false;
+		}
 		if self.changes != judged.changes {
 			let (now, then) = (&self.policy, &judged.policy);
 			let counts = match via {
@@ -235,6 +238,12 @@ impl Access {
 				g.at = std::time::Instant::now();
 			}
 		}
+	}
+
+	/// The host's user disconnected this device or removed its pairing: it has to prove itself for its next session.
+	/// The whole entry goes, also with another session of it still open: the end of that one starts no new grace.
+	fn forget(&mut self, key: &[u8; 32]) {
+		self.graces.remove(key);
 	}
 
 	/// New access settings. Nobody rides on having been let in under the old ones: every grace ends, also the one a
@@ -300,8 +309,7 @@ impl HostShared {
 			}
 			ended.extend(ids);
 			self.note_blocked(key, false);
-			// The whole entry: the end of a session it still counted would start the grace anew.
-			self.access.lock().unwrap().graces.remove(key);
+			self.access.lock().unwrap().forget(key);
 			// Last: a session that begins after this finds neither the grace nor the pairing.
 			let mut g = self.revoked.lock().unwrap();
 			g.retain(|_, at| at.elapsed() < REVOKED_KEPT);
@@ -683,7 +691,7 @@ impl Host {
 		})
 	}
 
-	/// Paired devices were forgotten: no reconnect grace either.
+	/// End the reconnect grace of every device that is not connected now.
 	pub fn forget_grace(&self) {
 		self.shared.drop_graces();
 	}
@@ -698,8 +706,14 @@ impl Host {
 		self.shared.sessions.lock().unwrap().len()
 	}
 
-	/// Disconnect one client (it is sent `Bye`).
+	/// Disconnect one client (it is sent `Bye`). Its device's reconnect grace ends too, also when another session of
+	/// it stays open: unless it is paired or access is unattended, its next session needs the password (or the
+	/// approver) again, and with 2FA on every one needs a code.
 	pub fn kick(&self, session: u64) {
+		let key = self.shared.links.lock().unwrap().get(&session).and_then(|l| l.key);
+		if let Some(key) = key {
+			self.shared.access.lock().unwrap().forget(&key);
+		}
 		if let Some(k) = self.shared.sessions.lock().unwrap().get(&session) {
 			k.notify_one();
 		}
@@ -739,8 +753,9 @@ impl Host {
 		self.shared.start_view_only.store(on, std::sync::atomic::Ordering::SeqCst);
 	}
 
-	/// Disconnect every client.
+	/// Disconnect every client, as [`Host::kick`] does with one.
 	pub fn kick_all(&self) {
+		self.shared.access.lock().unwrap().graces.clear();
 		for k in self.shared.sessions.lock().unwrap().values() {
 			k.notify_one();
 		}
@@ -813,6 +828,29 @@ mod tests {
 		a.enter(20, Some(A), AuthVia::OneTime, &j);
 		a.leave(10, &A);
 		assert_eq!(a.graces[&A].live.len(), 1);
+	}
+
+	#[test]
+	fn a_disconnected_device_has_no_grace_and_the_others_keep_theirs() {
+		const B: [u8; 32] = [2; 32];
+		let mut a = with("p", "");
+		let j = a.judge(None);
+		assert!(a.enter(1, Some(A), AuthVia::Password, &j) && a.enter(2, Some(A), AuthVia::PreAuth, &j));
+		assert!(a.enter(3, Some(B), AuthVia::Password, &j));
+		a.leave(3, &B);
+		// Being let in on the grace at that moment.
+		let riding = a.judge(Some(&A));
+		assert!(riding.preauthorized);
+		a.forget(&A);
+		assert!(!a.enter(4, Some(A), AuthVia::PreAuth, &riding));
+		// Its other session goes on, but neither that nor its end lets the device in.
+		assert!(!a.judge(Some(&A)).preauthorized);
+		a.leave(2, &A);
+		assert!(!a.judge(Some(&A)).preauthorized);
+		assert!(a.judge(Some(&B)).preauthorized);
+		// Proved anew: a grace again.
+		let j = a.judge(Some(&A));
+		assert!(a.enter(5, Some(A), AuthVia::Password, &j) && a.judge(Some(&A)).preauthorized);
 	}
 
 	#[test]

@@ -894,7 +894,10 @@ impl HostControl for HostManager {
 			// Ends their sessions too.
 			(Some(host), key) => {
 				let n = host.forget_paired(key);
-				host.forget_grace();
+				// "Forget all" starts over with everybody; one removal leaves the other devices alone.
+				if key.is_none() {
+					host.forget_grace();
+				}
 				n
 			}
 			(None, Some(k)) => pairing::forget(DIR, k) as usize,

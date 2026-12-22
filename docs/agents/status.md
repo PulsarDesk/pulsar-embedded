@@ -40,6 +40,9 @@ See the README's "Known limitations".
   `config_path` is `None`). Removals, blocks and settings are saved on a full disk too (`store.rs`).
 - A changed password, one-time password, unattended or 2FA setting ends every 90 s reconnect grace, and one that a live
   session would leave. Paired devices are not affected; sessions go on.
+- "Disconnect" on the hosting card ends that device's reconnect grace too (`Host::kick`), also when another session of
+  it stays open. A paired device still comes back without a password. Removing one pairing leaves the graces of the
+  other devices; "Forget all" ends those of every device that is not connected.
 - Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
   request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
   first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.

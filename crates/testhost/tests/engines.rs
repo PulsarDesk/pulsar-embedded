@@ -1150,6 +1150,60 @@ async fn removing_a_pairing_ends_its_sessions_and_its_grace() {
 	rig.host.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnected_device_needs_the_password_and_the_others_keep_their_grace() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	use pulsar_host_engine::{pairing, AuthVia};
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.password = "secret";
+	o.busy = BusyPolicy::Share;
+	let Some(rig) = rig(o).await else { return };
+	let ended = || rig.host_events().iter().filter(|e| matches!(e, HostEvent::SessionEnded { .. })).count();
+	let vias = || -> Vec<AuthVia> {
+		rig.host_events().iter().filter_map(|e| if let HostEvent::SessionStarted { via, .. } = e { Some(*via) } else { None }).collect()
+	};
+	let connect = |key: &'static str, password: &str| {
+		let mut p = rig.params();
+		p.password = password.into();
+		let config = rig.client_config(key);
+		async move { Client::connect(&config, p, Box::new(Rec::default())).await }
+	};
+
+	// A and B (which leaves by itself), and C, paired.
+	let a1 = connect("a.key", "secret").await.unwrap();
+	let b = connect("b.key", "secret").await.unwrap();
+	let c = connect("c.key", "secret").await.unwrap();
+	until("the sessions", Duration::from_secs(5), || started(&rig).len() == 3).await;
+	c.send_data(DataMsg::PairRequest { name: "C".into() });
+	until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 1).await;
+	b.disconnect().await;
+	until("B leaves", Duration::from_secs(5), || ended() == 1).await;
+
+	// Disconnected: only that session ends, and the device has to prove itself.
+	rig.host.kick(started(&rig)[0].session);
+	until("the session ends", Duration::from_secs(5), || ended() == 2).await;
+	assert_eq!(rig.host.sessions(), 1);
+	let err = connect("a.key", "").await.err().expect("refused");
+	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+
+	// Neither that nor the removal of C's pairing touched B.
+	let key = pairing::paired_devices(&rig.dir)[0].key.clone();
+	assert_eq!(rig.host.forget_paired(Some(&key)), 1);
+	until("C's session ends", Duration::from_secs(5), || ended() == 3).await;
+	let b = connect("b.key", "").await.expect("B is within its grace");
+	until("B again", Duration::from_secs(5), || started(&rig).len() == 4).await;
+	assert_eq!(vias()[3], AuthVia::PreAuth);
+
+	// With the password A is back, and a session it ends itself leaves the grace as before.
+	let a = connect("a.key", "secret").await.unwrap();
+	a.disconnect().await;
+	until("A leaves", Duration::from_secs(5), || ended() == 4).await;
+	let a = connect("a.key", "").await.expect("within the grace");
+	drop((a, a1, b, c));
+	rig.host.stop().await;
+}
+
 /// Not paired: a block lasts until the device proves a password (or the host stops). "Start new connections
 /// without control" is not such a block and is never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
