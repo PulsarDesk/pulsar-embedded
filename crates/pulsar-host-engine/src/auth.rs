@@ -53,7 +53,7 @@ pub(crate) struct Gate {
 }
 
 /// The settings a connection is judged by (read fresh for every connection).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Policy {
 	pub unattended: bool,
 	pub connect_password: String,
@@ -172,7 +172,7 @@ impl Gate {
 	/// Run the whole gate for one incoming session and put the verdict on the wire. `Ok((via,
 	/// view_only))` = accepted (`Ok` was sent); `Err(why)` = not (`Denied` was sent unless the
 	/// client left). `paired` / `preauthorized`: the client's key is trusted / was let in moments
-	/// ago (see `pairing`, `HostShared::preauthorized`). `src`: whom its wrong guesses count against.
+	/// ago (see `pairing`, `HostShared::judge`). `src`: whom its wrong guesses count against.
 	pub(crate) async fn admit(
 		&self,
 		session: &mut Session,

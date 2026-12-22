@@ -824,12 +824,12 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		(Some(path), Some(key)) => crate::pairing::is_paired(path, key),
 		_ => false,
 	};
-	let preauthorized = pubkey.as_ref().is_some_and(|k| host.preauthorized(k));
 	// Whom its wrong guesses count against: a device this host knows by its key, else its ID or address.
 	let known = pubkey.filter(|k| host.pairing.as_ref().is_some_and(|path| crate::pairing::is_known(path, k)));
 	let src = Source::new(known, session.peer().0, peer_ip);
-	let policy = host.policy();
-	let (via, view_only) = match host.gate.admit(&mut session, &peer, &src, &policy, paired, preauthorized).await {
+	let judged = host.judge(pubkey.as_ref());
+	let policy = &judged.policy;
+	let (via, view_only) = match host.gate.admit(&mut session, &peer, &src, policy, paired, judged.preauthorized).await {
 		Ok(v) => v,
 		Err(reason) => {
 			tracing::info!(%peer, reason, "client not let in");
@@ -861,7 +861,10 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let listed = crate::pairing::list_session(host.pairing.as_deref(), pubkey.as_ref(), |by_user| {
 		// Taken off the paired list while it was being let in.
 		if pubkey.is_some_and(|k| host.revoked_since(&k, began)) {
-			return None;
+			return Err("its pairing was removed");
+		}
+		if !host.enter(sid, graced, via, &judged) {
+			return Err("the access settings changed");
 		}
 		let inherited = by_user || (unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k)));
 		if let Some(k) = pubkey.filter(|_| !unasked && !view_only) {
@@ -870,17 +873,16 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		let blocked = Arc::new(AtomicBool::new(!view_only && (host.start_view_only.load(Ordering::SeqCst) || inherited)));
 		host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), key: pubkey, blocked: blocked.clone(), wake: wake_msg });
 		host.sessions.lock().unwrap().insert(sid, kick.clone());
-		if let Some(k) = graced {
-			host.preauth_add(k);
-		}
-		Some(blocked)
+		Ok(blocked)
 	});
-	let Some(blocked) = listed else {
-		let reason = "its pairing was removed";
-		tracing::info!(%peer, reason, "client not let in");
-		let _ = service::send_bye_via(&session.sender()).await;
-		(host.events)(HostEvent::SessionRejected { peer, reason });
-		return;
+	let blocked = match listed {
+		Ok(b) => b,
+		Err(reason) => {
+			tracing::info!(%peer, reason, "client not let in");
+			let _ = service::send_bye_via(&session.sender()).await;
+			(host.events)(HostEvent::SessionRejected { peer, reason });
+			return;
+		}
 	};
 	let info = PeerInfo {
 		session: sid,
@@ -1101,7 +1103,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	host.sessions.lock().unwrap().remove(&sid);
 	host.links.lock().unwrap().remove(&sid);
 	if let Some(k) = graced {
-		host.preauth_remove(&k);
+		host.leave(sid, &k);
 	}
 	// The manager sees its channel close, closes the capture and releases the input.
 	if tokio::time::timeout(Duration::from_secs(10), manager).await.is_err() {

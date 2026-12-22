@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 
 use crate::auth::{Gate, Policy};
 use crate::backend::{AudioSource, Backends, InputSink, VideoSource};
-use crate::config::{Approver, EventSink, HostConfig, HostEvent, HostOptions};
+use crate::config::{Approver, AuthVia, EventSink, HostConfig, HostEvent, HostOptions};
 use crate::stream::{DropFilter, StreamCounters};
 
 /// Why the host could not start.
@@ -132,7 +132,6 @@ pub(crate) struct HostShared {
 	pub events: EventSink,
 	pub gate: Gate,
 	pub transmit_audio: bool,
-	policy: Mutex<Policy>,
 	owner: Mutex<Option<Owner>>,
 	/// Held by the session whose capture is open: there is one encoder.
 	pub encoder: Arc<tokio::sync::Mutex<()>>,
@@ -153,8 +152,7 @@ pub(crate) struct HostShared {
 	pub counters: Arc<StreamCounters>,
 	/// `paired_devices.json` next to `config.json`; `None` for an in-memory config (no pairing).
 	pub pairing: Option<std::path::PathBuf>,
-	/// Devices let in: key -> (live sessions, when the last one was let in). See `preauthorized`.
-	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
+	access: Mutex<Access>,
 	/// Devices whose controls the host's user took and that are not on the paired list (it keeps its own). See
 	/// [`HostShared::keeps_blocked`].
 	blocked_keys: Mutex<std::collections::HashSet<[u8; 32]>>,
@@ -171,34 +169,110 @@ pub(crate) struct HostShared {
 /// second window): as the desktop host.
 const PREAUTH_RECENT: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// The access settings and who rides on having been let in under them: one lock, so that a change of the settings
+/// and a session coming in never miss each other.
+#[derive(Default)]
+struct Access {
+	policy: Policy,
+	/// Devices let in. See [`Access::judge`].
+	graces: HashMap<[u8; 32], Grace>,
+	/// Counts the changes of `policy`.
+	changes: u64,
+}
+
+struct Grace {
+	/// The device's live sessions. By id: one whose grace was dropped must not touch that of a later one.
+	live: std::collections::HashSet<u64>,
+	/// When the last one was let in or ended.
+	at: std::time::Instant,
+}
+
+impl Grace {
+	fn holds(&self) -> bool {
+		!self.live.is_empty() || self.at.elapsed() < PREAUTH_RECENT
+	}
+}
+
+impl Access {
+	/// The settings a session of the device `key` is judged by. It is preauthorized with a live session here, or when
+	/// it was let in within [`PREAUTH_RECENT`]. A view-only session never counts (it proved nothing).
+	fn judge(&self, key: Option<&[u8; 32]>) -> Judged {
+		Judged {
+			policy: self.policy.clone(),
+			preauthorized: key.and_then(|k| self.graces.get(k)).is_some_and(Grace::holds),
+			changes: self.changes,
+		}
+	}
+
+	/// Session `sid` was let in by `via`: from now on it gives its device `key` a grace. False when the settings
+	/// changed while it was being let in and what let it in no longer counts.
+	fn enter(&mut self, sid: u64, key: Option<[u8; 32]>, via: AuthVia, judged: &Judged) -> bool {
+		if self.changes != judged.changes {
+			let (now, then) = (&self.policy, &judged.policy);
+			let counts = match via {
+				AuthVia::PreAuth => false,
+				AuthVia::Unattended => now.unattended,
+				AuthVia::Password => now.connect_password == then.connect_password,
+				AuthVia::OneTime | AuthVia::Operator | AuthVia::Paired => true,
+			};
+			if !counts || (now.needs_totp(via) && now.totp_secret != then.totp_secret) {
+				return false;
+			}
+		}
+		if let Some(key) = key {
+			self.graces.retain(|_, g| g.holds());
+			let g = self.graces.entry(key).or_insert_with(|| Grace { live: Default::default(), at: std::time::Instant::now() });
+			g.live.insert(sid);
+			g.at = std::time::Instant::now();
+		}
+		true
+	}
+
+	/// Session `sid` ends. The device may come back within [`PREAUTH_RECENT`], unless its grace was dropped.
+	fn leave(&mut self, sid: u64, key: &[u8; 32]) {
+		if let Some(g) = self.graces.get_mut(key) {
+			if g.live.remove(&sid) {
+				g.at = std::time::Instant::now();
+			}
+		}
+	}
+
+	/// New access settings. Nobody rides on having been let in under the old ones: every grace ends, also the one a
+	/// session that is live now would leave behind.
+	fn set(&mut self, policy: Policy) {
+		if self.policy != policy {
+			self.policy = policy;
+			self.changes += 1;
+			self.graces.clear();
+		}
+	}
+}
+
+/// The access settings a session is judged by, as they were when it came.
+pub(crate) struct Judged {
+	pub policy: Policy,
+	/// The device was let in moments ago, or has a session that is.
+	pub preauthorized: bool,
+	changes: u64,
+}
+
 /// How long a removal is remembered for sessions still being let in (an approval or a 2FA code takes a minute or two).
 const REVOKED_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl HostShared {
-	pub(crate) fn policy(&self) -> Policy {
-		self.policy.lock().unwrap().clone()
+	/// See [`Access::judge`].
+	pub(crate) fn judge(&self, key: Option<&[u8; 32]>) -> Judged {
+		self.access.lock().unwrap().judge(key)
 	}
 
-	/// The device with this key has a live session here, or was let in within
-	/// [`PREAUTH_RECENT`]. A view-only session never counts (it proved nothing).
-	pub(crate) fn preauthorized(&self, key: &[u8; 32]) -> bool {
-		self.preauth.lock().unwrap().get(key).is_some_and(|(live, at)| *live > 0 || at.elapsed() < PREAUTH_RECENT)
+	/// See [`Access::enter`].
+	pub(crate) fn enter(&self, sid: u64, key: Option<[u8; 32]>, via: AuthVia, judged: &Judged) -> bool {
+		self.access.lock().unwrap().enter(sid, key, via, judged)
 	}
 
-	pub(crate) fn preauth_add(&self, key: [u8; 32]) {
-		let mut g = self.preauth.lock().unwrap();
-		g.retain(|_, (live, at)| *live > 0 || at.elapsed() < PREAUTH_RECENT);
-		let e = g.entry(key).or_insert((0, std::time::Instant::now()));
-		e.0 += 1;
-		e.1 = std::time::Instant::now();
-	}
-
-	/// The session ends: one live session less. The recent time stays (a reconnect).
-	pub(crate) fn preauth_remove(&self, key: &[u8; 32]) {
-		if let Some(e) = self.preauth.lock().unwrap().get_mut(key) {
-			e.0 = e.0.saturating_sub(1);
-			e.1 = std::time::Instant::now();
-		}
+	/// See [`Access::leave`].
+	pub(crate) fn leave(&self, sid: u64, key: &[u8; 32]) {
+		self.access.lock().unwrap().leave(sid, key);
 	}
 
 	/// The device's controls were taken or given ([`Host::set_blocked`], or let in anew with them).
@@ -227,7 +301,7 @@ impl HostShared {
 			ended.extend(ids);
 			self.note_blocked(key, false);
 			// The whole entry: the end of a session it still counted would start the grace anew.
-			self.preauth.lock().unwrap().remove(key);
+			self.access.lock().unwrap().graces.remove(key);
 			// Last: a session that begins after this finds neither the grace nor the pairing.
 			let mut g = self.revoked.lock().unwrap();
 			g.retain(|_, at| at.elapsed() < REVOKED_KEPT);
@@ -302,16 +376,9 @@ impl HostShared {
 		live || self.blocked_keys.lock().unwrap().contains(key)
 	}
 
-	/// Forget every grace (access changed, pairing revoked): the next connect proves itself,
-	/// live sessions too once they end.
-	pub(crate) fn preauth_clear(&self) {
-		let mut g = self.preauth.lock().unwrap();
-		g.retain(|_, (live, _)| *live > 0);
-		let long_ago = std::time::Instant::now().checked_sub(PREAUTH_RECENT).unwrap_or_else(std::time::Instant::now);
-		for e in g.values_mut() {
-			// Live sessions still count while they last.
-			e.1 = long_ago;
-		}
+	/// End the grace of every device that has no session now.
+	fn drop_graces(&self) {
+		self.access.lock().unwrap().graces.retain(|_, g| !g.live.is_empty());
 	}
 
 	/// `session` asks for the stream.
@@ -409,10 +476,13 @@ impl Host {
 			events: events.clone(),
 			gate,
 			transmit_audio: core.transmit_audio,
-			policy: Mutex::new(Policy {
-				unattended,
-				connect_password: core.connect_password.clone(),
-				totp_secret: core.totp_secret.clone(),
+			access: Mutex::new(Access {
+				policy: Policy {
+					unattended,
+					connect_password: core.connect_password.clone(),
+					totp_secret: core.totp_secret.clone(),
+				},
+				..Access::default()
 			}),
 			owner: Mutex::new(None),
 			encoder: Arc::new(tokio::sync::Mutex::new(())),
@@ -428,7 +498,6 @@ impl Host {
 			watchers: Mutex::new(HashMap::new()),
 			counters: Arc::new(StreamCounters::default()),
 			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
-			preauth: Mutex::new(HashMap::new()),
 			blocked_keys: Mutex::default(),
 			revoked: Mutex::default(),
 			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),
@@ -591,15 +660,14 @@ impl Host {
 		self.shared.gate.rotate_otp();
 	}
 
-	/// Change the access settings for connections from now on (the settings screen changed).
+	/// Change the access settings for connections from now on (the settings screen changed). Live sessions go on, but
+	/// once the settings are different, a device that is not paired has to prove itself for its next one.
 	pub fn set_access(&self, unattended: bool, connect_password: &str, totp_secret: &str) {
-		// New rules: nobody rides on an earlier verdict.
-		self.shared.preauth_clear();
-		*self.shared.policy.lock().unwrap() = Policy {
+		self.shared.access.lock().unwrap().set(Policy {
 			unattended,
 			connect_password: connect_password.to_string(),
 			totp_secret: totp_secret.to_string(),
-		};
+		});
 		if let Some(d) = &self.discovery {
 			d.set_paused(unattended);
 		}
@@ -617,7 +685,7 @@ impl Host {
 
 	/// Paired devices were forgotten: no reconnect grace either.
 	pub fn forget_grace(&self) {
-		self.shared.preauth_clear();
+		self.shared.drop_graces();
 	}
 
 	/// Counters of the video path (keyframes, RFI) since the host started.
@@ -702,4 +770,69 @@ pub async fn run(config: HostConfig, backends: Backends, events: EventSink) -> R
 	let _host = Host::start(config, backends, events, HostExtras::default()).await?;
 	std::future::pending::<()>().await;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn with(password: &str, totp: &str) -> Access {
+		Access { policy: policy(false, password, totp), ..Access::default() }
+	}
+
+	fn policy(unattended: bool, password: &str, totp: &str) -> Policy {
+		Policy { unattended, connect_password: password.into(), totp_secret: totp.into() }
+	}
+
+	const A: [u8; 32] = [1; 32];
+
+	#[test]
+	fn a_device_let_in_has_a_grace_until_the_settings_change() {
+		let mut a = with("old", "");
+		let j = a.judge(Some(&A));
+		assert!(!j.preauthorized && !a.judge(None).preauthorized);
+		assert!(a.enter(1, Some(A), AuthVia::Password, &j) && a.enter(2, Some(A), AuthVia::PreAuth, &j));
+		a.leave(1, &A);
+		a.leave(2, &A);
+		assert!(a.judge(Some(&A)).preauthorized, "it left a moment ago");
+		// Saved again as they were: nothing happens.
+		a.set(policy(false, "old", ""));
+		assert!(a.judge(Some(&A)).preauthorized);
+		// Changed or removed: over, for a session that is live now too, also once it ends.
+		for (i, password) in ["new", ""].into_iter().enumerate() {
+			let sid = 10 + i as u64;
+			let j = a.judge(Some(&A));
+			assert!(a.enter(sid, Some(A), AuthVia::OneTime, &j) && a.judge(Some(&A)).preauthorized);
+			a.set(policy(false, password, ""));
+			assert!(!a.judge(Some(&A)).preauthorized);
+			a.leave(sid, &A);
+			assert!(!a.judge(Some(&A)).preauthorized, "its end starts no new grace");
+		}
+		// The end of an older session does not touch a later one.
+		let j = a.judge(Some(&A));
+		a.enter(20, Some(A), AuthVia::OneTime, &j);
+		a.leave(10, &A);
+		assert_eq!(a.graces[&A].live.len(), 1);
+	}
+
+	#[test]
+	fn what_let_a_session_in_must_still_count_when_it_enters() {
+		use AuthVia::*;
+		let enters = |from: Policy, to: Policy, via| {
+			let mut a = Access { policy: from, ..Access::default() };
+			let j = a.judge(Some(&A));
+			a.set(to);
+			let entered = a.enter(1, Some(A), via, &j);
+			assert_eq!(entered, a.graces.contains_key(&A));
+			entered
+		};
+		let changed = |via| enters(policy(false, "old", ""), policy(false, "new", ""), via);
+		assert!(!changed(Password) && !changed(PreAuth));
+		assert!(changed(OneTime) && changed(Operator) && changed(Paired));
+		assert!(enters(policy(false, "same", ""), policy(true, "same", ""), Password));
+		assert!(!enters(policy(true, "", ""), policy(false, "", ""), Unattended));
+		// Two-factor turned on meanwhile: only the person at the host may let it in without a code.
+		let totp = |via| enters(policy(false, "x", ""), policy(false, "x", "S"), via);
+		assert!(!totp(Password) && !totp(Paired) && totp(Operator));
+	}
 }

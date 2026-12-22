@@ -764,7 +764,20 @@ async fn a_device_let_in_moments_ago_reconnects_without_the_password() {
 	// Another device has no grace; and new access rules end the grace.
 	let err = Client::connect(&rig.client_config("b.key"), rig.params(), Box::new(Rec::default())).await.err().expect("refused");
 	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+	rig.host.set_access(false, "secret", "");
+	let err = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.err().expect("refused");
+	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+
+	// Connected while the password is removed: its session goes on, but leaves no grace.
+	let mut p = rig.params();
+	p.password = String::from("secret");
+	let rec = Rec::default();
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
 	rig.host.set_access(false, "", "");
+	let before = rec.frames();
+	until("it still streams", Duration::from_secs(10), || rec.frames() >= before + 30).await;
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || rig.host.sessions() == 0).await;
 	let err = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.err().expect("refused");
 	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
 	rig.host.stop().await;
