@@ -237,7 +237,7 @@ impl Desk {
 	}
 
 	/// Can a copy that began here write here? Asked before each write, and never answered from memory: the next file
-	/// would be made in the empty mount point.
+	/// would be made in the empty mount point. When it is not known what the copy began on, a drive has to be there.
 	fn check(&self, t: &Target) -> Result<(), Reason> {
 		if t.note.is_empty() && t.folder == self.app.received {
 			return Ok(());
@@ -252,6 +252,8 @@ impl Desk {
 			if (self.app.volume)(at).as_ref() != Some(&began) {
 				return Err(Reason::NoDrive);
 			}
+		} else if self.unplugged(&t.folder) {
+			return Err(Reason::NoDrive);
 		}
 		if t.folder.is_dir() && self.open().allows(&t.folder) { Ok(()) } else { Err(Reason::NoFolder) }
 	}
@@ -432,6 +434,27 @@ mod tests {
 			Err(Reason::NoDrive) => {}
 			Ok(t) => assert_eq!(desk.check(&t), Err(Reason::NoDrive), "{t:?}"),
 			t => panic!("{t:?}"),
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The drive came and went while its folder was looked at, so nothing is known of it: then at least one has to be there.
+	#[test]
+	fn a_drive_nothing_is_known_of_is_still_watched() {
+		let answers = Arc::new(Mutex::new(Vec::new()));
+		let (dir, desk) = desk("unknown", Arc::new({
+			let answers = answers.clone();
+			move |_| answers.lock().unwrap().pop().flatten()
+		}));
+		let drive = Some(Volume { mount: dir.join("mnt/usb0"), size: 7 });
+		let bare = Some(Volume { mount: "/".into(), size: 1 });
+		*answers.lock().unwrap() = vec![drive.clone(), None];
+		let t = desk.choose("mnt/usb0/games").unwrap();
+		*answers.lock().unwrap() = vec![drive];
+		assert_eq!(desk.check(&t), Ok(()));
+		for gone in [bare, None] {
+			*answers.lock().unwrap() = vec![gone];
+			assert_eq!(desk.check(&t), Err(Reason::NoDrive));
 		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
