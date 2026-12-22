@@ -954,6 +954,38 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 	let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// An upload next to a stream: the picture does not suffer. (Pieces are not sent again when one is lost, so the client
+/// sends no faster than the host takes them.) `COPY_MB`: the size (4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stream_goes_on_while_a_file_comes_in() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	let mb: usize = std::env::var("COPY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+	let chunks = (mb << 20) / 2048;
+	let Some(rig) = rig(RigOptions::new(Codec::H264)).await else { return };
+	let rec = Rec::default();
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
+	until("frames", Duration::from_secs(10), || rec.frames() >= 60).await;
+	let arrived = || rig.events.lock().unwrap().iter().filter(|e| matches!(e, HostEvent::File { msg: DataMsg::FileChunk { .. }, .. })).count();
+
+	let (t0, before) = (Instant::now(), rec.frames());
+	client.send_data(DataMsg::FileBegin { id: 1, name: "up".into(), size: (mb << 20) as u64, chunks: chunks as u32 });
+	for i in 0..chunks {
+		client.send_data(DataMsg::FileChunk { id: 1, index: i as u32, data: vec![5; 2048] });
+		if i % 64 == 63 {
+			until("the pieces", Duration::from_secs(5), || arrived() + 64 > i).await;
+		}
+	}
+	client.send_data(DataMsg::FileEnd { id: 1 });
+	until("the last piece", Duration::from_secs(5), || arrived() == chunks).await;
+	tokio::time::sleep(Duration::from_secs(2).saturating_sub(t0.elapsed())).await;
+	let (took, frames, stats) = (t0.elapsed(), rec.frames() - before, client.stats());
+	client.disconnect().await;
+	let fps = frames as f64 / took.as_secs_f64();
+	println!("{mb} MB next to {fps:.1} frames a second");
+	assert!(fps > 45.0 && stats.frames_dropped == 0, "{fps:.1} of 60 frames a second: {stats:?}");
+	rig.host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connecting_again_does_not_give_blocked_controls_back() {
 	let mut o = RigOptions::new(Codec::H264);
