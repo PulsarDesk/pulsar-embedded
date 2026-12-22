@@ -61,8 +61,9 @@ which means `received`. Released versions cannot name a folder: their files go t
 `crates/pulsar-host-engine/src/copies.rs` (`Desk`), on pulsar-core's `accept`, `before_write` and `overwrite`.
 
 - **Not possible, with the reason on both sides**: `NoFolder` (not there), `ReadOnly` (cannot be written to, tried with an
-  empty file), `NoDrive` (the drive is not connected). The copy waits with that reason, and "Continue" tries again. Nothing
-  goes to `received` instead.
+  empty file), `NoDrive` (the drive is not connected). The copy waits with that reason, and "Continue" tries again: on
+  either device when it had begun, else only on the one that sends it, as the console has nothing of it then (its list
+  offers no "Continue" and says so). Nothing goes to `received` instead.
 - **Private folders** (`FsRoots`) are neither read nor written, whatever they are called: "..", links, another letter
   case, a second mount or a hard link (compared by inode number and birth time, because nullfs shows another device
   number; by the last change where a file system has no birth time). Browsing, downloads, targets and updates use the same
@@ -75,7 +76,7 @@ which means `received`. Released versions cannot name a folder: their files go t
   rename.
 - **A drive that goes**: `Target::note` keeps the target's mount point and the file system's size, as JSON. They are compared
   when a copy goes on and before each file, folder, write and rename; the answer is never cached, so nothing lands in the
-  empty mount point. (Only what the private folders are is looked up at most four times a second.) An empty note is
+  empty mount point. If nothing could be found out about the file system at the start, some drive has to be there. (Only what the private folders are is looked up at most four times a second.) An empty note is
   `received`.
 - **Given up while the drive is out**: the core deletes the half file when the drive is back and the host starts, a device
   connects or a copy begins (`transfer::sweep`). Not a half *small* file (up to 4 MiB, `.pulsar-*.tmp`): a core defect.
