@@ -1443,6 +1443,52 @@ async fn a_real_drive_is_pulled_out() {
 	let _ = std::fs::remove_dir_all(&mnt);
 }
 
+/// Cancelled while the drive is out: nothing of the copy is on it once it is back and somebody copies again.
+/// `unshare -rm cargo test -p testhost --test engines -- --ignored a_copy_cancelled`.
+#[cfg(target_os = "linux")]
+#[ignore = "needs the right to mount"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_cancelled_without_its_drive_leaves_nothing_on_it() {
+	let run = |cmd: &str, args: &[&str]| assert!(std::process::Command::new(cmd).args(args).status().unwrap().success(), "{cmd} {args:?}");
+	let mnt = scratch();
+	let (drive, usb) = (mnt.join("drive"), mnt.join("usb0"));
+	let (d, u) = (drive.display().to_string(), usb.display().to_string());
+	std::fs::create_dir_all(&drive).unwrap();
+	std::fs::create_dir_all(&usb).unwrap();
+	run("mount", &["-t", "tmpfs", "-o", "size=900m", "none", &d]);
+	run("mount", &["--bind", &d, &u]);
+	let host = HostCopies { drives: vec![mnt.join("usb")], ..HostCopies::default() };
+	let mut o = RigOptions::new(Codec::H264);
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("mnt".into(), mnt.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { panic!("no recordings") };
+	let big = rig.dir.join("big.pkg");
+	std::fs::write(&big, vec![7u8; 400 << 20]).unwrap();
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let id = copies.get().send(vec![Source::path(&big)], "mnt/usb0");
+	until("some of it", Duration::from_secs(60), || host.status.lock().unwrap().last().is_some_and(|s| s.bytes > 20 << 20)).await;
+	run("umount", &["-l", &u]);
+	let stands = |s: &Status| matches!(s.state, State::Paused(_));
+	until("it stops", Duration::from_secs(5), || host.has(stands) && copies.has(stands)).await;
+	copies.get().cancel(&id);
+	until("given up", Duration::from_secs(10), || transfer::stored(&rig.dir.join("host-transfers")).is_empty()).await;
+	assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 1, "the half file cannot be reached");
+	run("mount", &["--bind", &d, &u]);
+	let one = rig.dir.join("one.txt");
+	std::fs::write(&one, b"1").unwrap();
+	copies.get().send(vec![Source::path(&one)], "mnt/usb0");
+	until("the next one", Duration::from_secs(20), || host.has(|s| s.state == State::Done)).await;
+	assert_eq!(tree(&drive).into_keys().collect::<Vec<_>>(), [PathBuf::from("one.txt")]);
+	client.disconnect().await;
+	rig.host.stop().await;
+	run("umount", &["-l", &u]);
+	run("umount", &["-l", &d]);
+	let _ = std::fs::remove_dir_all(&mnt);
+}
+
 /// A client without the transfers (`ConnectParams::copies`), as every Pulsar before them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_client_still_copies_single_files() {

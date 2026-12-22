@@ -415,4 +415,51 @@ mod tests {
 			assert!(roots.resolve("all/sys").is_some());
 		}
 	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_second_mount_shows_the_same_file_and_another_drive_does_not() {
+		let a = Id { ino: 5, dev: 1, stamp: (true, 100, 7) };
+		assert_eq!(a, Id { dev: 2, ..a }, "nullfs passes on all but the device");
+		assert_eq!(a, Id { stamp: (true, 100, 8), ..a }, "changed in between");
+		assert_ne!(a, Id { dev: 2, stamp: (true, 200, 7), ..a });
+		assert_ne!(a, Id { dev: 2, stamp: (false, 100, 7), ..a }, "a time of another kind");
+		assert_ne!(a, Id { ino: 6, ..a });
+	}
+
+	/// `unshare -rm cargo test -p pulsar-host-engine -- --ignored mounted_again`
+	#[cfg(target_os = "linux")]
+	#[ignore = "needs the right to mount"]
+	#[test]
+	fn a_denied_folder_mounted_again_is_still_denied() {
+		let dir = std::env::temp_dir().join(format!("pulsar-fs-mount-{}", std::process::id()));
+		let own = dir.join("data/app");
+		for d in ["data/app/transfers/host", "data/homebrew", "mnt/data", "mnt/app", "mnt/state", "mnt/key", "mnt/usb0/games"] {
+			std::fs::create_dir_all(dir.join(d)).unwrap();
+		}
+		std::fs::write(own.join("identity.key"), b"secret").unwrap();
+		std::fs::write(dir.join("mnt/key/file"), b"").unwrap();
+		let bind = |from: &str, to: &str| {
+			let ok = std::process::Command::new("mount").arg("--bind").args([dir.join(from), dir.join(to)]).status().unwrap().success();
+			assert!(ok, "{from} {to}");
+		};
+		bind("data", "mnt/data");
+		bind("data/app", "mnt/app");
+		bind("data/app/transfers", "mnt/state");
+		bind("data/app/identity.key", "mnt/key/file");
+		let roots = FsRoots(vec![("data".into(), dir.join("data")), ("mnt".into(), dir.join("mnt"))], vec![own.clone()]);
+		for p in ["mnt/data/app", "mnt/data/app/transfers", "mnt/app", "mnt/app/transfers/host", "mnt/state", "mnt/state/host", "mnt/key/file"] {
+			assert!(roots.resolve(p).is_none(), "{p}");
+		}
+		let names = |p: &str| roots.list(p).into_iter().map(|e| e.name).collect::<Vec<_>>();
+		assert_eq!(names("mnt"), ["data", "key", "usb0"]);
+		assert!(names("mnt/key").is_empty());
+		for p in ["data/homebrew", "mnt/data/homebrew", "mnt/usb0/games"] {
+			assert!(roots.resolve(p).is_some(), "{p}");
+		}
+		for m in ["mnt/key/file", "mnt/state", "mnt/app", "mnt/data"] {
+			assert!(std::process::Command::new("umount").arg(dir.join(m)).status().unwrap().success());
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
 }
