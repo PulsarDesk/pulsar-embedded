@@ -13,7 +13,8 @@
 //!   5 minutes, 20 wrong passwords rotate the one-time password, and the connect password and the
 //!   2FA code each have a budget that all strangers share;
 //! * with a TOTP secret set, a client that came in by password or unattended access must also
-//!   send the current code.
+//!   send the current code. A code lets one session in (`twofa`), and after many wrong ones the
+//!   host's user is told ([`HostEvent::WrongCodes`]).
 //!
 //! * a paired device (its key in `paired_devices.json`, see `pairing`) skips the password, the
 //!   approver and the lockout, not the 2FA.
@@ -27,8 +28,9 @@ use std::time::{Duration, Instant};
 use pulsar_core::service::{self, AuthAttempt, ClientAuth, Credential, TotpReply};
 use pulsar_core::Session;
 
-use crate::config::{Approval, ApprovalRequest, Approver, AuthVia};
+use crate::config::{Approval, ApprovalRequest, Approver, AuthVia, EventSink, HostEvent};
 use crate::throttle::{Secret, Source, Throttle};
+use crate::twofa::{check_code, CodeCheck};
 
 /// How long the host waits for a client's first message before it drops the session.
 const FIRST_MESSAGE: Duration = Duration::from_secs(60);
@@ -48,8 +50,8 @@ pub(crate) struct Gate {
 	otp: Mutex<String>,
 	throttle: Throttle,
 	approver: Option<Approver>,
-	/// Called with the new one-time password after each rotation.
-	on_otp: Box<dyn Fn(String) + Send + Sync>,
+	/// Told the new one-time password after each rotation, and about many wrong 2FA codes.
+	events: EventSink,
 }
 
 /// The settings a connection is judged by (read fresh for every connection).
@@ -76,9 +78,9 @@ enum Check {
 }
 
 impl Gate {
-	pub(crate) fn new(one_time_password: bool, approver: Option<Approver>, on_otp: Box<dyn Fn(String) + Send + Sync>) -> Self {
+	pub(crate) fn new(one_time_password: bool, approver: Option<Approver>, events: EventSink) -> Self {
 		let otp = if one_time_password { service::gen_password() } else { String::new() };
-		Self { otp: Mutex::new(otp), throttle: Throttle::default(), approver, on_otp }
+		Self { otp: Mutex::new(otp), throttle: Throttle::default(), approver, events }
 	}
 
 	/// Ask the person at the host, if the host has a way to ask.
@@ -104,7 +106,7 @@ impl Gate {
 			*g = if on { service::gen_password() } else { String::new() };
 			g.clone()
 		};
-		(self.on_otp)(new);
+		(self.events)(HostEvent::OneTimePassword(new));
 	}
 
 	/// Replace the one-time password (no-op when there is none).
@@ -117,7 +119,7 @@ impl Gate {
 			*g = service::gen_password();
 			g.clone()
 		};
-		(self.on_otp)(new);
+		(self.events)(HostEvent::OneTimePassword(new));
 	}
 
 	/// A client proved `used`: consume it if it is still the live one (single use).
@@ -130,7 +132,7 @@ impl Gate {
 			*g = service::gen_password();
 			g.clone()
 		};
-		(self.on_otp)(new);
+		(self.events)(HostEvent::OneTimePassword(new));
 		true
 	}
 
@@ -189,10 +191,11 @@ impl Gate {
 			Err(_) => return Err("timed out"),
 		};
 		let mut view_only = false;
-		let via = if policy.unattended {
-			AuthVia::Unattended
-		} else if preauthorized {
+		// With unattended access too when a code is asked for: the one the device sent moments ago is used up.
+		let via = if preauthorized && (!policy.unattended || policy.needs_totp(AuthVia::Unattended)) {
 			AuthVia::PreAuth
+		} else if policy.unattended {
+			AuthVia::Unattended
 		} else if paired {
 			// Before the lockout: a paired device guesses nothing, so a stranger's wrong guesses
 			// from the same address cannot lock it out.
@@ -315,11 +318,17 @@ impl Gate {
 						self.throttle.refund(src);
 						return Err("too many wrong 2FA codes");
 					}
-					if pulsar_core::totp::code_valid_now(secret, &code) {
+					let check = check_code(secret, &code);
+					if check != CodeCheck::Wrong {
 						self.throttle.refund(src);
 						self.throttle.give_back(Secret::Totp, src);
+					} else if let Some(wrong) = self.throttle.totp_alert(src, Instant::now()) {
+						(self.events)(HostEvent::WrongCodes { wrong });
+					}
+					if check == CodeCheck::Right {
 						return Ok(());
 					}
+					// A used code is no guess, but the client hears the same: it asks for another one.
 					wrong += 1;
 					if wrong >= TOTP_MAX_WRONG {
 						return Err("wrong 2FA code");
@@ -336,7 +345,7 @@ mod tests {
 	use super::*;
 
 	fn gate() -> Gate {
-		Gate::new(true, None, Box::new(|_| {}))
+		Gate::new(true, None, std::sync::Arc::new(|_| {}))
 	}
 
 	#[test]
@@ -363,7 +372,7 @@ mod tests {
 
 	#[test]
 	fn no_one_time_password_when_it_is_off() {
-		let g = Gate::new(false, None, Box::new(|_| {}));
+		let g = Gate::new(false, None, std::sync::Arc::new(|_| {}));
 		assert!(g.otp().is_empty());
 		assert!(!g.try_consume_otp(""));
 		g.rotate_otp();
@@ -372,11 +381,13 @@ mod tests {
 
 	const SECRET: &str = "JBSWY3DPEHPK3PXP";
 
-	/// A code that is right now (tried out on four threads; core only checks codes).
-	fn right_code() -> String {
+	/// A code that is right now and for the next 30 s (tried out on four threads; core only checks codes).
+	fn right_code(secret: &str) -> String {
+		use pulsar_core::totp::code_valid;
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
 		std::thread::scope(|s| {
 			let parts: Vec<_> = (0..4)
-				.map(|t| s.spawn(move || (t..1_000_000).step_by(4).map(|n| format!("{n:06}")).find(|c| pulsar_core::totp::code_valid_now(SECRET, c))))
+				.map(|t| s.spawn(move || (t..1_000_000).step_by(4).map(|n| format!("{n:06}")).find(|c| code_valid(secret, c, now) && code_valid(secret, c, now + 30))))
 				.collect();
 			parts.into_iter().find_map(|p| p.join().unwrap()).expect("a valid code")
 		})
@@ -385,6 +396,17 @@ mod tests {
 	/// One session through the gate over loopback. The client answers a 2FA prompt with `code` and
 	/// gives up when anything was wrong.
 	async fn connect(g: &Gate, src: &Source, policy: &Policy, password: &str, code: &str) -> Result<AuthVia, Refusal> {
+		connect_as(g, src, policy, password, code, false).await
+	}
+
+	async fn connect_as(
+		g: &Gate,
+		src: &Source,
+		policy: &Policy,
+		password: &str,
+		code: &str,
+		preauthorized: bool,
+	) -> Result<AuthVia, Refusal> {
 		use pulsar_core::{NetworkMode, Node};
 		use service::HostAuth;
 		let any = "127.0.0.1:0".parse().unwrap();
@@ -404,7 +426,7 @@ mod tests {
 				}
 			}
 		};
-		let gate = g.admit(&mut h, "peer", src, policy, false, false);
+		let gate = g.admit(&mut h, "peer", src, policy, false, preauthorized);
 		tokio::pin!(gate);
 		let verdict = tokio::select! {
 			v = &mut gate => v,
@@ -438,13 +460,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn two_factor_codes_are_limited_with_unattended_access() {
-		let g = gate();
+		let told = std::sync::Arc::new(Mutex::new(Vec::new()));
+		let g = Gate::new(true, None, {
+			let told = told.clone();
+			std::sync::Arc::new(move |e| told.lock().unwrap().push(e))
+		});
 		let policy = Policy { unattended: true, totp_secret: SECRET.into(), ..Policy::default() };
 		// A fresh ID for every guess. "x" is never a valid code.
 		for id in 1..=10 {
+			assert!(told.lock().unwrap().is_empty());
 			assert_eq!(connect(&g, &Source::Id(id), &policy, "", "x").await, Err("gave up"));
 		}
-		let code = right_code();
+		assert_eq!(*told.lock().unwrap(), [HostEvent::WrongCodes { wrong: 10 }]);
+		let code = right_code(SECRET);
 		assert_eq!(connect(&g, &Source::Id(99), &policy, "", &code).await, Err("too many wrong 2FA codes"));
 		assert_eq!(connect(&g, &Source::Known([7; 32]), &policy, "", &code).await, Ok(AuthVia::Unattended));
 
@@ -454,5 +482,26 @@ mod tests {
 			assert_eq!(connect(&g, &Source::Id(1), &policy, "", "x").await, Err("gave up"));
 		}
 		assert_eq!(connect(&g, &Source::Id(1), &policy, "", &code).await, Err("locked out"));
+	}
+
+	#[tokio::test]
+	async fn a_two_factor_code_works_once() {
+		// A secret of its own: the codes used are kept for the whole process.
+		let secret = "KRUGS4ZANFZSAYJA";
+		let g = gate();
+		let unattended = Policy { unattended: true, totp_secret: secret.into(), ..Policy::default() };
+		let attended = Policy { connect_password: "sezam".into(), totp_secret: secret.into(), ..Policy::default() };
+		let (a, b) = (Source::Id(1), Source::Id(2));
+		let code = right_code(secret);
+		assert_eq!(connect(&g, &a, &unattended, "", &code).await, Ok(AuthVia::Unattended));
+		// Seen or overheard: worth nothing, for the same device or another, and no guess either.
+		for _ in 0..6 {
+			assert_eq!(connect(&g, &b, &unattended, "", &code).await, Err("gave up"));
+		}
+		assert_eq!(connect(&gate(), &a, &attended, "sezam", &code).await, Err("gave up"));
+		// The device let in moments ago needs none; without 2FA unattended access stays what it was.
+		assert_eq!(connect_as(&g, &a, &unattended, "", "", true).await, Ok(AuthVia::PreAuth));
+		let open = Policy { unattended: true, ..Policy::default() };
+		assert_eq!(connect_as(&g, &a, &open, "", "", true).await, Ok(AuthVia::Unattended));
 	}
 }

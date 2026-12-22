@@ -142,6 +142,8 @@ struct Status {
 	received: pulsar_console_ui::Received,
 	received_notices: crate::received::Notices,
 	blocked: bool,
+	/// Wrong two-factor codes within a day, until the notice was closed in the app (it stays when the host stops).
+	wrong_codes: usize,
 }
 
 /// The id and kind of the list's first card: the console's home screen, streamed whole (the desktop app's
@@ -378,6 +380,12 @@ impl HostManager {
 					} else {
 						st.others.retain(|(id, _)| *id != session);
 					}
+				}
+				HostEvent::WrongCodes { wrong } => {
+					st.wrong_codes = wrong;
+					// In the language chosen in the app; "Auto" is only known to the app itself.
+					let (settings, _) = crate::app::load(std::path::Path::new(DIR));
+					notify(&format!("Pulsar: {}", pulsar_console_ui::wrong_codes_title(settings.language)));
 				}
 				HostEvent::Error(e) => notify(&format!("Pulsar host: {e}")),
 				HostEvent::Chat { text, .. } => {
@@ -791,6 +799,14 @@ impl HostControl for HostManager {
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
 			host.new_one_time_password();
 		}
+	}
+
+	fn wrong_codes(&self) -> usize {
+		self.status.lock().unwrap().wrong_codes
+	}
+
+	fn wrong_codes_seen(&self) {
+		self.status.lock().unwrap().wrong_codes = 0;
 	}
 
 	fn chat(&self) -> Vec<pulsar_console_ui::ChatLine> {

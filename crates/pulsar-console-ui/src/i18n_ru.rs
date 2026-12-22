@@ -348,6 +348,7 @@ pub(crate) static RUSSIAN: &[(&str, &str)] = &[
 	("Sign in to the relay", "Войти на ретранслятор"),
 	("Signed in", "Вход выполнен"),
 	("Someone at the other device has to allow this connection.", "Кто-то у другого устройства должен разрешить это подключение."),
+	("Someone is guessing two-factor codes", "Кто-то подбирает двухфакторные коды"),
 	("Someone who connects can only watch until you allow control: Options on the hosting card, then Give the controls back.", "Подключившийся может только смотреть, пока вы не разрешите управление: Options на карточке трансляции, затем «Вернуть управление»."),
 	("Speed", "Скорость"),
 	("Split screen", "Разделённый экран"),
@@ -499,6 +500,7 @@ pub(crate) static RUSSIAN: &[(&str, &str)] = &[
 	("{} s", "{} с"),
 	("{} s ago", "{} с назад"),
 	("{} wk ago", "{} нед. назад"),
+	("{} wrong codes within a day. Nobody got in with them, and Pulsar limits how many can be tried.", "Неверных кодов за сутки: {}. С ними никто не вошёл, и Pulsar ограничивает число попыток."),
 	("{} y ago", "{} г. назад"),
 	("{} \u{00b7} {} available", "{} · доступно: {}"),
 ];

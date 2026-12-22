@@ -56,6 +56,7 @@ mod types;
 mod ui;
 mod widgets;
 
+pub use notices::wrong_codes_title;
 pub use types::*;
 pub use ui::{PointerClick, Ui};
 mod split;

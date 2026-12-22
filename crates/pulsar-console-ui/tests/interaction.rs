@@ -1713,6 +1713,34 @@ fn the_update_offer_takes_the_mouse() {
 }
 
 #[test]
+fn the_notice_about_wrong_codes_stays_until_it_is_closed() {
+	for (language, button) in [
+		(Language::English, buttons::CROSS),
+		(Language::Turkish, buttons::CIRCLE),
+		(Language::Russian, buttons::CROSS),
+		(Language::Kazakh, buttons::CIRCLE),
+	] {
+		let mut rig = Rig::checked(busy_state());
+		rig.set(|s| {
+			s.settings.language = language;
+			s.wrong_codes = 10;
+			// An offer waits behind it.
+			s.update = UpdateState::Available { version: String::from("0.2.0"), notes: Vec::new(), size_bytes: 1 };
+		});
+		assert_eq!(rig.ui.screen(), Screen::Notice);
+		rig.wait(1000);
+		rig.press(buttons::LEFT);
+		assert_eq!(rig.ui.screen(), Screen::Notice);
+		assert!(rig.take().is_empty());
+		rig.press(button);
+		assert_eq!(rig.take(), vec![Action::WrongCodesSeen]);
+		rig.set(|s| s.wrong_codes = 0);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.take(), vec![Action::UpdateStart], "the offer, with its own button in focus");
+	}
+}
+
+#[test]
 fn a_click_beside_a_dialog_closes_it_and_on_it_does_nothing() {
 	let mut rig = Rig::new(busy_state());
 	// The split layout dialog: up to the console's name, left, Cross.

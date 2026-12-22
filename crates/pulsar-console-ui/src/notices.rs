@@ -1,7 +1,7 @@
 //! Layers the app raises on its own: an update (offered, then downloaded, checked, installed and the app
-//! started again, with its progress), and a relay that asks for a password.
+//! started again, with its progress), a relay that asks for a password, and many wrong two-factor codes.
 //!
-//! The app owns both states ([`AppState::update`], [`AppState::relay_ask`]); the UI only shows them and reports
+//! The app owns the states ([`AppState::update`], [`AppState::relay_ask`], [`AppState::wrong_codes`]); the UI only shows them and reports
 //! the user's choice. "Later" is remembered here for the version (or the relay) it was given for.
 
 use crate::gfx::{R, SH, SW};
@@ -24,6 +24,8 @@ const PAD: i32 = 56;
 pub(crate) enum Notice {
 	Update,
 	Relay,
+	/// Somebody sends wrong two-factor codes. Stays until it is closed.
+	WrongCodes,
 	/// The relay's round trips (opened from the home screen's header).
 	RelayDetails,
 }
@@ -53,6 +55,11 @@ impl UpdateState {
 	}
 }
 
+/// What the notice about wrong two-factor codes says first (the host's notification says it too).
+pub fn wrong_codes_title(l: Language) -> &'static str {
+	tr(l, "Someone is guessing two-factor codes")
+}
+
 /// The step under way: 0 download, 1 check, 2 install, 3 start again.
 fn update_step(u: &UpdateState) -> Option<usize> {
 	match u {
@@ -79,7 +86,7 @@ fn mb(bytes: u64) -> String {
 }
 
 impl Ui {
-	/// The notice in front, if any (an update under way first, then an offer, then the relay).
+	/// The notice in front, if any (an update under way first, then wrong two-factor codes, an offer, the relay).
 	pub(crate) fn notice(&self) -> Option<Notice> {
 		if self.flow.relay_details {
 			return Some(Notice::RelayDetails);
@@ -87,6 +94,9 @@ impl Ui {
 		let u = &self.app.update;
 		if u.busy() || matches!(u, UpdateState::Failed { .. }) {
 			return Some(Notice::Update);
+		}
+		if self.app.wrong_codes > 0 {
+			return Some(Notice::WrongCodes);
 		}
 		if let UpdateState::Available { version, .. } = u {
 			if self.flow.update_later.as_deref() != Some(version.as_str()) {
@@ -201,6 +211,7 @@ impl Ui {
 				_ => {}
 			},
 			Notice::RelayDetails => {}
+			Notice::WrongCodes => self.act(Action::WrongCodesSeen),
 			Notice::Relay => {
 				let relay = self.app.relay_ask.as_ref().map(|a| a.relay.clone()).unwrap_or_default();
 				self.flow.relay_later = Some(relay.clone());
@@ -237,6 +248,18 @@ impl Ui {
 				];
 				let f = crate::modal::draw_question(s, tr(l, "Sign in to the relay"), &body, &buttons, (!self.flow.notice_on_later) as usize, 0x66);
 				widgets::hint_bar(s, &[(Glyph::Cross, tr(l, "Select")), (Glyph::Circle, tr(l, "Later"))]);
+				f
+			}
+			Notice::WrongCodes => {
+				let l = s.lang;
+				let body = trf(
+					l,
+					"{} wrong codes within a day. Nobody got in with them, and Pulsar limits how many can be tried.",
+					&[&self.app.wrong_codes.to_string()],
+				);
+				let buttons = vec![(tr(l, "Close").to_string(), Btn::Neutral)];
+				let f = crate::modal::draw_question(s, wrong_codes_title(l), &body, &buttons, 0, 0x6a);
+				widgets::hint_bar(s, &[(Glyph::Circle, tr(l, "Close"))]);
 				f
 			}
 			Notice::Update => self.draw_update(s),

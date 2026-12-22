@@ -1204,6 +1204,39 @@ async fn a_disconnected_device_needs_the_password_and_the_others_keep_their_grac
 	rig.host.stop().await;
 }
 
+/// A 2FA code works once, so the device that sent it needs none for a quick reconnect, with unattended access too,
+/// until the host's user disconnects it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_two_factor_code_lets_one_session_in() {
+	use pulsar_client_engine::pulsar_core::totp::code_valid;
+	const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+	let Some(rig) = rig(RigOptions::new(Codec::H264)).await else { return };
+	rig.host.set_access(true, "", SECRET);
+	let connect = |key: &'static str, code: &str| {
+		let mut p = rig.params();
+		p.totp = code.into();
+		let config = rig.client_config(key);
+		async move { Client::connect(&config, p, Box::new(Rec::default())).await }
+	};
+	let ended = || rig.host_events().iter().filter(|e| matches!(e, HostEvent::SessionEnded { .. })).count();
+	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+	let code = (0..1_000_000).map(|n| format!("{n:06}")).find(|c| code_valid(SECRET, c, now) && code_valid(SECRET, c, now + 30)).unwrap();
+
+	let client = connect("a.key", &code).await.unwrap();
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || ended() == 1).await;
+	let err = connect("b.key", &code).await.err().expect("used");
+	assert!(matches!(err, ClientError::WrongTotp), "{err:?}");
+	let client = connect("a.key", "").await.expect("let in moments ago");
+	until("the second session", Duration::from_secs(5), || started(&rig).len() == 2).await;
+	rig.host.kick(started(&rig)[1].session);
+	until("it is disconnected", Duration::from_secs(5), || ended() == 2).await;
+	let err = connect("a.key", "").await.err().expect("asked again");
+	assert!(matches!(err, ClientError::TotpRequired), "{err:?}");
+	drop(client);
+	rig.host.stop().await;
+}
+
 /// Not paired: a block lasts until the device proves a password (or the host stops). "Start new connections
 /// without control" is not such a block and is never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

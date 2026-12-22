@@ -105,6 +105,11 @@ pub trait HostControl: Send + Sync + 'static {
 	fn pulse_off(&self) {}
 	/// A new one-time password.
 	fn new_password(&self) {}
+	/// Wrong two-factor codes the host got within a day, until the user has seen the notice; 0: nothing to tell.
+	fn wrong_codes(&self) -> usize {
+		0
+	}
+	fn wrong_codes_seen(&self) {}
 	/// The chat with the connected device and the files it sent (this session).
 	fn chat(&self) -> Vec<pulsar_console_ui::ChatLine> {
 		Vec::new()
@@ -1376,6 +1381,7 @@ impl Brain {
 			local_relay: self.host.local_relay(),
 			split: self.split_info(),
 			session_settings: if self.split_on() { self.session_settings_of(self.menu_pane()) } else { None },
+			wrong_codes: self.host.wrong_codes(),
 			relay_ask: self.host.relay_auth_needed().or(self.client_relay_ask).map(|wrong| pulsar_console_ui::RelayAsk {
 				relay: self.settings.relay.clone(),
 				code: false,
@@ -2793,6 +2799,7 @@ impl Brain {
 			Action::HostBlockSession { id, blocked } => self.host.set_session_blocked(id, blocked),
 			Action::HostKick => self.host.kick(),
 			Action::HostNewPassword => self.host.new_password(),
+			Action::WrongCodesSeen => self.host.wrong_codes_seen(),
 			Action::SendClipboard(text) => {
 				if let Conn::Live { client, .. } = &self.conn {
 					client.send_data(DataMsg::Clipboard(text));

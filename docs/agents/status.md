@@ -27,7 +27,9 @@ See the README's "Known limitations".
 
 - Wrong passwords and 2FA codes are limited per source and in all (`pulsar-host-engine` `throttle.rs`; rules in
   `docs/spec/session-protocol.md` section 4.2). `known_clients.json` keeps the keys of clients with a budget of
-  their own; it grants no access.
+  their own; it grants no access. A 2FA code lets one session in (`twofa.rs`); a device let in moments ago is not
+  asked for another, with unattended access too. At 10 wrong codes within a day the user gets a notification and a
+  notice in the app that stays until it is closed (`HostEvent::WrongCodes`, `AppState::wrong_codes`), once a day.
 - A client without control gets no files, clipboard or launches, and pairs only when the person at the console says
   yes. Controls taken from a device stay taken when it connects again unasked, until they are given back. A paired
   device keeps that in `paired_devices.json` (`blocked`): across restarts and however it comes in, until the controls

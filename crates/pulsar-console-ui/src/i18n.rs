@@ -428,6 +428,7 @@ static TURKISH: &[(&str, &str)] = &[
 	("Sign in to the relay", "Relay’e giriş yap"),
 	("Signed in", "Giriş yapıldı"),
 	("Someone at the other device has to allow this connection.", "Diğer cihazın başındaki biri bu bağlantıya izin vermeli."),
+	("Someone is guessing two-factor codes", "Biri doğrulama kodlarını tahmin etmeye çalışıyor"),
 	("Someone who connects can only watch until you allow control: Options on the hosting card, then Give the controls back.", "Bağlanan kişi, sen kontrol izni verene kadar sadece izler: paylaşım kartında Options, sonra Kontrolü geri ver."),
 	("Speed", "Hız"),
 	("Split screen", "Bölünmüş ekran"),
@@ -579,6 +580,7 @@ static TURKISH: &[(&str, &str)] = &[
 	("{} s", "{} sn"),
 	("{} s ago", "{} sn önce"),
 	("{} wk ago", "{} hf önce"),
+	("{} wrong codes within a day. Nobody got in with them, and Pulsar limits how many can be tried.", "Bir gün içinde {} yanlış kod girildi. Bunlarla kimse giremedi; Pulsar kaç kod denenebileceğini de sınırlıyor."),
 	("{} y ago", "{} yıl önce"),
 	("{} \u{00b7} {} available", "{} · {} hazır"),
 ];

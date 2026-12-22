@@ -348,6 +348,7 @@ pub(crate) static KAZAKH: &[(&str, &str)] = &[
 	("Sign in to the relay", "Релейге кіру"),
 	("Signed in", "Кірді"),
 	("Someone at the other device has to allow this connection.", "Екінші құрылғының басындағы адам бұл қосылуға рұқсат беруі керек."),
+	("Someone is guessing two-factor codes", "Біреу тексеру кодтарын теріп көруде"),
 	("Someone who connects can only watch until you allow control: Options on the hosting card, then Give the controls back.", "Қосылған адам сіз басқаруға рұқсат бергенше тек көреді: бөлісу картасында Options, содан кейін «Басқаруды қайтару»."),
 	("Speed", "Жылдамдық"),
 	("Split screen", "Бөлінген экран"),
@@ -499,6 +500,7 @@ pub(crate) static KAZAKH: &[(&str, &str)] = &[
 	("{} s", "{} с"),
 	("{} s ago", "{} с бұрын"),
 	("{} wk ago", "{} апта бұрын"),
+	("{} wrong codes within a day. Nobody got in with them, and Pulsar limits how many can be tried.", "Бір тәулік ішінде {} қате код енгізілді. Олармен ешкім кіре алмады, Pulsar әрекеттер санын да шектейді."),
 	("{} y ago", "{} жыл бұрын"),
 	("{} \u{00b7} {} available", "{} · {} қолжетімді"),
 ];

@@ -182,7 +182,7 @@ pub enum AuthVia {
 	/// A paired device: its key is in `paired_devices.json` (see `pairing`).
 	Paired,
 	/// The same device has a session that is let in, or was let in within the last 90 s
-	/// (a reconnect, a second window).
+	/// (a reconnect, a second window). With unattended access only while the host asks for 2FA codes.
 	PreAuth,
 }
 
@@ -230,6 +230,8 @@ pub enum HostEvent {
 	/// A file transfer message from the client (`FileBegin` / `FileChunk` / `FileEnd`), as it came: pieces can be
 	/// missing, out of order, ahead of their start, or of a file whose start was refused.
 	File { session: u64, msg: pulsar_core::service::DataMsg },
+	/// Many wrong 2FA codes came in (`wrong` within a day): somebody may be guessing them. Sent once a day at most.
+	WrongCodes { wrong: usize },
 	/// Something went wrong that the user should see.
 	Error(String),
 }

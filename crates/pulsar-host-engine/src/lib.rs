@@ -34,6 +34,7 @@ mod session;
 mod store;
 mod stream;
 mod throttle;
+mod twofa;
 
 pub use backend::{
 	AudioInfo, AudioReader, AudioSource, Backends, Codec, CodecCaps, EncoderControl, Feedback, FrameInfo, FrameReader,

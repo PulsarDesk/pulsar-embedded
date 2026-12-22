@@ -471,10 +471,7 @@ impl Host {
 		let port = node.local_addr().map(|a| a.port()).unwrap_or(0);
 
 		let unattended = core.unattended_access;
-		let gate = Gate::new(config.options.one_time_password && !unattended, extras.approver, {
-			let events = events.clone();
-			Box::new(move |otp| events(HostEvent::OneTimePassword(otp)))
-		});
+		let gate = Gate::new(config.options.one_time_password && !unattended, extras.approver, events.clone());
 		let shared = Arc::new(HostShared {
 			options: config.options.clone(),
 			video: backends.video,

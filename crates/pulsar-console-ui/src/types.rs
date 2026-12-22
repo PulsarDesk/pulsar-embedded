@@ -275,6 +275,8 @@ pub enum Action {
 	HostKick,
 	/// Hosting: a new one-time password.
 	HostNewPassword,
+	/// The notice about wrong two-factor codes was closed ([`AppState::wrong_codes`]).
+	WrongCodesSeen,
 	/// Text for the host's clipboard.
 	SendClipboard(String),
 	/// Look for an update now (Settings › Updates).
@@ -1102,6 +1104,8 @@ pub struct AppState {
 	pub update: UpdateState,
 	/// The relay asks for a password (shown once per relay until the user signs in or says later).
 	pub relay_ask: Option<RelayAsk>,
+	/// Wrong two-factor codes sent to this console's host within a day, while the user should be told; 0: nothing.
+	pub wrong_codes: usize,
 	/// The relay checks of the last minutes, oldest first (for the relay details).
 	pub relay_history: Vec<RelayProbe>,
 	pub local_relay: LocalRelay,

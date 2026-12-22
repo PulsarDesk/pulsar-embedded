@@ -26,6 +26,13 @@ const GLOBAL_COOLDOWN: Duration = Duration::from_secs(60);
 /// One more guess per this long once a [`Secret`]'s budget is empty: 288 a day. For a 2FA code
 /// (three of a million are valid at a time) that is under 0.1 % a day.
 const REFILL: Duration = Duration::from_secs(300);
+/// 2FA codes: after [`SLOW_AFTER`] wrong ones within a [`DAY`] only one more per hour, until they are a day old
+/// (as the desktop host). Guessing without a pause then gets about 24 a day.
+const REFILL_SLOW: Duration = Duration::from_secs(3600);
+const SLOW_AFTER: usize = 20;
+/// The host's user is told at this many wrong 2FA codes within a day, once a day.
+const ALERT_AFTER: usize = 10;
+const DAY: Duration = Duration::from_secs(86_400);
 /// Stale sources are dropped above this many.
 const MAX_SOURCES: usize = 1024;
 
@@ -93,6 +100,8 @@ struct Fails {
 struct Budget {
 	left: u32,
 	at: Instant,
+	/// When the guesses of the last [`DAY`] were paid for (right ones are taken out again).
+	wrong: Vec<Instant>,
 }
 
 #[derive(Default)]
@@ -102,6 +111,8 @@ struct State {
 	budgets: HashMap<(Secret, Option<Source>), Budget>,
 	wrong_passwords: u32,
 	last_rotation: Option<Instant>,
+	/// When the host's user was last told about wrong 2FA codes.
+	alerted: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -153,22 +164,37 @@ impl Throttle {
 	/// Pay for one guess at `secret`; false = nothing left, the guess must not be checked.
 	pub(crate) fn take(&self, secret: Secret, src: &Source, now: Instant) -> bool {
 		let mut s = self.0.lock().unwrap();
-		let b = s.budgets.entry(budget_key(secret, src)).or_insert(Budget { left: secret.burst(), at: now });
-		let steps = (now.saturating_duration_since(b.at).as_secs() / REFILL.as_secs()) as u32;
+		let b = s.budgets.entry(budget_key(secret, src)).or_insert(Budget { left: secret.burst(), at: now, wrong: Vec::new() });
+		b.wrong.retain(|t| now.saturating_duration_since(*t) < DAY);
+		let refill = if secret == Secret::Totp && b.wrong.len() >= SLOW_AFTER { REFILL_SLOW } else { REFILL };
+		let steps = (now.saturating_duration_since(b.at).as_secs() / refill.as_secs()) as u32;
 		b.left = b.left.saturating_add(steps).min(secret.burst());
-		b.at = if b.left == secret.burst() { now } else { b.at + REFILL * steps };
+		b.at = if b.left == secret.burst() { now } else { b.at + refill * steps };
 		if b.left == 0 {
 			tracing::warn!(?secret, "too many wrong guesses overall: not checking this one");
 			return false;
 		}
 		b.left -= 1;
+		b.wrong.push(now);
 		true
+	}
+
+	/// After a wrong 2FA code: how many there were within a day, when the host's user should hear about it now.
+	pub(crate) fn totp_alert(&self, src: &Source, now: Instant) -> Option<usize> {
+		let mut s = self.0.lock().unwrap();
+		let wrong = s.budgets.get(&budget_key(Secret::Totp, src))?.wrong.len();
+		if wrong < ALERT_AFTER || s.alerted.is_some_and(|t| now.saturating_duration_since(t) < DAY) {
+			return None;
+		}
+		s.alerted = Some(now);
+		Some(wrong)
 	}
 
 	/// The guess was right: give it back.
 	pub(crate) fn give_back(&self, secret: Secret, src: &Source) {
 		if let Some(b) = self.0.lock().unwrap().budgets.get_mut(&budget_key(secret, src)) {
 			b.left = (b.left + 1).min(secret.burst());
+			b.wrong.pop();
 		}
 	}
 
@@ -249,6 +275,45 @@ mod tests {
 			// The known device's budget is bounded too.
 			assert_eq!((0..1000).filter(|_| t.take(secret, &owner, now)).count(), burst);
 		}
+	}
+
+	/// Guessing without a pause gets about one 2FA code an hour, the host's user hears of it once a day, and a
+	/// quiet day brings the full budget back.
+	#[test]
+	fn sustained_2fa_guessing_slows_down_and_alerts_once_a_day() {
+		let (t, now) = (Throttle::default(), Instant::now());
+		let (mut day1, mut rest, mut alerts) = (0, 0, Vec::new());
+		for minute in 0..30 * 1440u64 {
+			let at = now + Duration::from_secs(minute * 60);
+			// A new ID every time.
+			let src = Source::Id(minute as u32 + 1);
+			if t.take(Secret::Totp, &src, at) {
+				*(if minute < 1440 { &mut day1 } else { &mut rest }) += 1;
+				alerts.extend(t.totp_alert(&src, at));
+			}
+		}
+		assert!((40..=45).contains(&day1), "{day1}");
+		assert!(rest <= 29 * 25, "{rest}");
+		assert_eq!(alerts[0], ALERT_AFTER);
+		assert!((29..=30).contains(&alerts.len()), "{}", alerts.len());
+		let later = now + DAY * 32;
+		assert_eq!((0..100).filter(|_| t.take(Secret::Totp, &Source::Id(1), later)).count(), 10);
+	}
+
+	/// Right codes do not count, a few typos do not raise the alarm, and the connect password does not slow down.
+	#[test]
+	fn only_many_wrong_2fa_codes_alert_or_slow_down() {
+		let (t, now, src) = (Throttle::default(), Instant::now(), Source::Known([7; 32]));
+		for _ in 0..50 {
+			assert!(t.take(Secret::Totp, &src, now));
+			t.give_back(Secret::Totp, &src);
+		}
+		for _ in 0..ALERT_AFTER - 1 {
+			assert!(t.take(Secret::Totp, &src, now));
+			assert_eq!(t.totp_alert(&src, now), None);
+		}
+		let passwords = (0..1440).filter(|m| t.take(Secret::Password, &src, now + Duration::from_secs(m * 60))).count();
+		assert!(passwords > 288, "{passwords}");
 	}
 
 	#[test]
