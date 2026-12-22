@@ -1200,7 +1200,16 @@ async fn a_disconnected_device_needs_the_password_and_the_others_keep_their_grac
 	a.disconnect().await;
 	until("A leaves", Duration::from_secs(5), || ended() == 4).await;
 	let a = connect("a.key", "").await.expect("within the grace");
-	drop((a, a1, b, c));
+	until("A again", Duration::from_secs(5), || started(&rig).len() == 6).await;
+
+	// "Disconnect" pressed while a session that ended by itself is still shown: it counts all the same.
+	let last = started(&rig)[5].session;
+	a.disconnect().await;
+	until("A leaves again", Duration::from_secs(5), || rig.host.sessions() == 1).await;
+	rig.host.kick(last);
+	let err = connect("a.key", "").await.err().expect("refused");
+	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+	drop((a1, b, c));
 	rig.host.stop().await;
 }
 

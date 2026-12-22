@@ -183,8 +183,9 @@ impl Gate {
 
 	/// Run the whole gate for one incoming session and put the verdict on the wire. `Ok((via,
 	/// view_only))` = accepted (`Ok` was sent); `Err(why)` = not (`Denied` was sent unless the
-	/// client left). `first`: its first message, always read, whatever the mode (it is the client's cue). `paired` / `preauthorized`: the client's key is trusted / was let in moments
-	/// ago (see `pairing`, `HostShared::judge`). `src`: whom its wrong guesses count against.
+	/// client left). `first`: its first message, always read, whatever the mode (it is the client's
+	/// cue). `paired` / `preauthorized`: the client's key is trusted / was let in moments ago (see
+	/// `pairing`, `HostShared::judge`). `src`: whom its wrong guesses count against.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn admit(
 		&self,
