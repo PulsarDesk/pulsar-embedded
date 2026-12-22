@@ -1123,6 +1123,49 @@ async fn a_copy_goes_on_after_the_host_went_away() {
 	rig.host.stop().await;
 }
 
+/// A client's download goes on after a restart of the host: the path is looked up again, with the checks it had at first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_goes_on_after_the_host_went_away() {
+	let host = HostCopies::default();
+	let shared = scratch();
+	let from = game(&shared, 60);
+	std::fs::create_dir_all(from.join("secret")).unwrap();
+	std::fs::write(from.join("secret/key"), b"key").unwrap();
+	let options = || {
+		let mut o = RigOptions::new(Codec::H264);
+		o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec!["secret".into()]));
+		o.copies = Some(host.clone());
+		o
+	};
+	let Some(mut rig) = rig(options()).await else { return };
+	let (copies, into) = (ClientCopies::default(), rig.dir.join("fetched"));
+	std::fs::create_dir_all(&into).unwrap();
+	for round in 0..2 {
+		let mut p = rig.params();
+		p.copies = Some(copies.params(&rig.dir));
+		let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+		if round == 0 {
+			copies.get().fetch("d/Game", true, &into);
+			until("some of it", Duration::from_secs(60), || copies.has(|s| s.bytes > 20 << 20)).await;
+			host.transfers.lock().unwrap().clear();
+			rig = restart(rig, options()).await;
+			client.disconnect().await;
+			assert!(!copies.has(|s| s.state == State::Done), "too fast for this test");
+			copies.status.lock().unwrap().clear();
+		} else {
+			until("the rest", Duration::from_secs(120), || copies.has(|s| s.state == State::Done)).await;
+			let first = copies.status.lock().unwrap().iter().find(|s| s.state == State::Running && s.bytes > 0).cloned().unwrap();
+			assert!(first.bytes > 10 << 20, "it started over: {first:?}");
+			client.disconnect().await;
+		}
+	}
+	let mut want = tree(&from);
+	want.retain(|p, _| !p.starts_with("secret"));
+	assert!(tree(&into.join("Game")) == want, "all but what is hidden");
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn taking_control_or_the_pairing_away_stops_a_copy() {
 	use pulsar_client_engine::pulsar_core::service::DataMsg;
