@@ -1166,6 +1166,83 @@ async fn a_download_goes_on_after_the_host_went_away() {
 	let _ = std::fs::remove_dir_all(&shared);
 }
 
+/// A copy into a folder that is not there leaves nothing on the host, so only the device that sends it can go on with it
+/// (the console's list offers no "Continue" then).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_could_not_begin_goes_on_from_the_other_side() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let one = rig.dir.join("one.txt");
+	std::fs::write(&one, b"1").unwrap();
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let id = copies.get().send(vec![Source::path(&one)], "d/later");
+	let stands = |s: &Status| s.id == id && s.state == State::Paused(Reason::NoFolder);
+	until("it stands", Duration::from_secs(20), || host.has(stands) && copies.has(stands)).await;
+	assert!(host.status.lock().unwrap().iter().all(|s| s.folder.is_none()), "the list knows it by that");
+	std::fs::create_dir_all(shared.join("later")).unwrap();
+	let here = host.transfers.lock().unwrap().values().next().cloned().unwrap();
+	here.resume(&id);
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	assert!(!host.has(|s| matches!(s.state, State::Running | State::Done)));
+	copies.get().resume(&id);
+	until("the copy", Duration::from_secs(20), || host.has(|s| s.id == id && s.state == State::Done)).await;
+	assert_eq!(std::fs::read(shared.join("later/one.txt")).unwrap(), b"1");
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// The device that is asked goes away without an answer: the host's list does not say for ever that it is being asked.
+/// It still asks its user when it is back (the host hears of that with the answer), and only the first answer counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_nobody_answered_comes_back_with_the_device() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let from = rig.dir.join("from/Game");
+	for (d, text) in [(&from, "a longer one from there"), (&shared.join("Game"), "here")] {
+		std::fs::create_dir_all(d).unwrap();
+		std::fs::write(d.join("save"), text).unwrap();
+	}
+	let mut id = String::new();
+	for round in 0..2 {
+		let copies = ClientCopies::default();
+		let mut p = rig.params();
+		p.copies = Some(copies.params(&rig.dir));
+		let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+		if round == 0 {
+			id = copies.get().send(vec![Source::path(&from)], "d");
+		}
+		let asked = |l: &Mutex<Vec<Status>>, here| l.lock().unwrap().iter().any(|s| s.id == id && s.question.as_ref().is_some_and(|q| q.answer_here == here));
+		until("the question", Duration::from_secs(20), || asked(&copies.status, true) && (round == 1 || asked(&host.status, false))).await;
+		if round == 0 {
+			host.status.lock().unwrap().clear();
+			client.disconnect().await;
+			until("nobody is asked", Duration::from_secs(20), || host.has(|s| s.id == id && s.question.is_none() && matches!(s.state, State::Paused(_)))).await;
+			host.status.lock().unwrap().clear();
+		} else {
+			assert!(copies.get().answer(&id, Existing::Update));
+			assert!(!copies.get().answer(&id, Existing::NewCopy), "answered already");
+			until("the update", Duration::from_secs(20), || host.has(|s| s.id == id && s.state == State::Done)).await;
+			client.disconnect().await;
+		}
+	}
+	assert_eq!(tree(&shared).len(), tree(&from).len() + 1, "one folder");
+	assert_eq!(std::fs::read_to_string(shared.join("Game/save")).unwrap(), "a longer one from there");
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn taking_control_or_the_pairing_away_stops_a_copy() {
 	use pulsar_client_engine::pulsar_core::service::DataMsg;
