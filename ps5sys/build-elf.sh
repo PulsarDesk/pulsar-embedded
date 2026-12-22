@@ -11,7 +11,8 @@
 #  - custom target: the FreeBSD target with emulated TLS (the payload loader has no PT_TLS);
 #  - libc's FreeBSD 11 ABI (cfg libc_unstable_freebsd_version="11"): 32-byte kevent, old stat;
 #    its versioned names (stat@FBSD_1.0 …) are renamed to the unversioned PS5 exports;
-#  - ps5_shims.c: clock_nanosleep and fcntl(F_DUPFD_CLOEXEC) emulated, small libc gaps filled.
+#  - ps5_shims.c: clock_nanosleep and fcntl(F_DUPFD_CLOEXEC) emulated, futimens and
+#    fdatasync on older calls, small libc gaps filled.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CRATE="$(cd "$1" && pwd)"
@@ -53,7 +54,8 @@ if [ ${#REDEF[@]} -gt 0 ]; then "$BIN/llvm-objcopy" "${REDEF[@]}" "$LIB"; fi
 mkdir -p "$(dirname "$OUT")"
 "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -Wall -o "$OUT" \
 	"$HERE/ps5_main.c" "$HERE/ps5_shims.c" "$@" "$LIB" \
-	-lpthread -lunwind -Wl,--wrap=clock_nanosleep -Wl,--wrap=fcntl
+	-lpthread -lunwind -Wl,--wrap=clock_nanosleep -Wl,--wrap=fcntl \
+	-Wl,--wrap=futimens -Wl,--wrap=fdatasync
 cp "$OUT" "$OUT.debug"
 "$PS5_PAYLOAD_SDK/bin/prospero-strip" "$OUT"
 ls -la "$OUT"

@@ -105,3 +105,30 @@ int dl_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *), void *data
 	(void)data;
 	return 0;
 }
+
+/* The SDK's libc.a futimens is raw syscall 546, one of the last FreeBSD 11 got: not tried on the PS5, where a missing
+ * one kills the payload. Rust std's File::set_times uses it (received files keep their dates). Linked with
+ * --wrap=futimens: the old futimes, which libkernel exports. The access time is left as "now" when it is not given. */
+#include <sys/stat.h>
+#include <sys/time.h>
+static struct timeval in_micros(struct timespec t, struct timeval now) {
+	if (t.tv_nsec == UTIME_NOW || t.tv_nsec == UTIME_OMIT)
+		return now;
+	struct timeval v = { t.tv_sec, t.tv_nsec / 1000 };
+	return v;
+}
+int __wrap_futimens(int fd, const struct timespec times[2]) {
+	struct timeval now, v[2];
+	if (times == NULL)
+		return futimes(fd, NULL);
+	gettimeofday(&now, NULL);
+	v[0] = in_micros(times[0], now);
+	v[1] = in_micros(times[1], now);
+	return futimes(fd, v);
+}
+
+/* fdatasync came with FreeBSD 11.1; whether libkernel's works is not known, and a failure would end every copy of a
+ * large file (Rust std's File::sync_data). Linked with --wrap=fdatasync: fsync does all of it. */
+int __wrap_fdatasync(int fd) {
+	return fsync(fd);
+}
