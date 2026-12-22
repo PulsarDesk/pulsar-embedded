@@ -23,6 +23,31 @@ Public summary. The detailed work log (with test machines and addresses) is kept
 
 See the README's "Known limitations".
 
+## 2026-12-22: folder copies (untested on the console)
+
+pulsar-core's `transfer` moves files and folders in both directions, below the stream: lost pieces are sent again, a
+folder keeps its structure, and a copy goes on after a dropped connection, rest mode or a restart. Read
+`docs/agents/file-transfer.md` in pulsar-core first; this is what the console adds.
+
+- **Host engine** (`HostExtras::copies`): a session's transfers start with it. They ask for the client's control all the
+  time, so blocking it or removing its pairing stops them at once; `Host::forget_paired` also deletes the state and the
+  half files of the removed devices. A client may fetch what the file manager shows (`FsRoots::source` leaves out the
+  hidden paths inside a folder too). What it sends goes to `received`, or into a folder below it when it names one: it
+  can read `/data`, `/user` and `/mnt` but never wrote there. Without `copies` a host takes no files.
+- **Client engine** (`ConnectParams::copies`): the same for a host that sends to the console, on each screen of a split.
+- **The app** (`ps5/host/src/copies.rs`): one list for both sides, on the screens and as notifications. The state is in
+  `/data/pulsar-ps5/transfers/{host,client}`, received files in `/data/pulsar-ps5/received`. Something there with the
+  same name stays: the new one gets a number. Copies nobody went on with for 14 days are dropped at the start.
+- Received files get mode 0755 when their copy is done: Windows sends no such bit, and the console starts nothing
+  without it. Only below the first item of a copy (`Status::saved_as`).
+- **Screens** (`crates/pulsar-console-ui/src/copies.rs`): the stream menu's Files row and the Files row in the hosting
+  card's Options open the list, with Pause, Continue, Cancel and Remove. Progress comes four times a second and draws
+  nothing over a bare stream; a copy that ended or stopped shows a note there.
+- **Older Pulsar on the other side**: single files as before, both ways, and its user reads in the chat why one did not
+  arrive. They cannot go on or be paused, and folders do not go to it. While it has no control its files are dropped
+  without that chat line (the core says nothing about them).
+- **PS5 calls**: `ps5_shims.c` replaces `futimens` and `fdatasync` (newest FreeBSD 11 calls) by `futimes` and `fsync`.
+
 ## 2026-12-22: host access limits (untested on the console)
 
 - Wrong passwords and 2FA codes are limited per source and in all (`pulsar-host-engine` `throttle.rs`; rules in
@@ -52,12 +77,7 @@ See the README's "Known limitations".
 - Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
   request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
   first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.
-- Received files (`ps5/host/src/received.rs`): no limit on size or number (people copy whole games). Refused only when
-  a file does not fit the free storage (counting what active transfers still bring) or cannot be written; the sender
-  reads why in the chat. A slow or paused transfer stays while its sender is connected. Pieces travel as datagrams
-  without a resend: each is written where its index says (up to 256 may come before the start), and a file with a lost
-  piece is deleted and the sender told to send it again. A thread of its own writes them (`received::Writer`), with at
-  most 64 MiB waiting. Folders arrive flat: the wire carries only the file's name.
+- Files and folders: see "2026-12-22: folder copies" below.
 - File manager: `/data/pulsar-ps5` is hidden; received files are the top folder `received`.
 
 ## 2026-12-04: watch-only sessions (desktop issue #19; untested on the console)

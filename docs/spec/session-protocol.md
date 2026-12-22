@@ -561,7 +561,8 @@ All are `Msg::Data(DataMsg)` datagrams, lossy.
 ## 14. Side channels a minimal host may ignore
 
 `serve_with`'s default handlers drop them (host.rs:79-111): clipboard, chat, file transfer
-(`FileBegin` / `FileChunk` / `FileEnd`), the file browser (`FsList` / `FsGet`), microphone audio
+(`FileBegin` / `FileChunk` / `FileEnd` of older versions; newer ones copy files and folders with tag `0x0b`, see
+`docs/agents/file-transfer.md` in pulsar-core), the file browser (`FsList` / `FsGet`), microphone audio
 (`Audio` / `AudioEnd`), voice calls (`Call` — a host that never sends `CallSignal::Hello` is never
 offered a call; core/call.rs:34-40), pairing (`PairRequest` / `Unpair` — an unanswered request times out
 on the client as "unsupported"), `ReverseRequest`, `Avatar` / `PeerName` / `PeerId` / `CursorLabel`
