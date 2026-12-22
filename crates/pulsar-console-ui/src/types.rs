@@ -1107,11 +1107,11 @@ pub struct AppState {
 	pub local_relay: LocalRelay,
 	/// The session's chat, oldest first.
 	pub chat: Vec<ChatLine>,
-	/// Files the host sent this session, newest last (saved under the app's folder).
-	pub received: Vec<String>,
+	/// Files the host sent this session (saved under the app's folder).
+	pub received: Received,
 	/// While hosting: the chat with the connected device, and the files it sent.
 	pub host_chat: Vec<ChatLine>,
-	pub host_received: Vec<String>,
+	pub host_received: Received,
 	/// Split screen (layout 0: off).
 	pub split: SplitInfo,
 	/// On a split screen: the settings of the session the stream menu works on (the screen controller 1 plays);
@@ -1288,6 +1288,21 @@ pub struct TotpSetup {
 	pub secret_grouped: String,
 	/// The last code was not right.
 	pub error: Option<String>,
+}
+
+/// The files that came in during a session. Not their list: a game has many thousands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Received {
+	pub count: usize,
+	/// The name of the newest one.
+	pub last: Option<String>,
+}
+
+impl Received {
+	pub fn add(&mut self, name: String) {
+		self.count += 1;
+		self.last = Some(name);
+	}
 }
 
 /// A device paired with this console's host.

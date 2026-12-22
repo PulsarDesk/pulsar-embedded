@@ -931,6 +931,12 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 		ev.iter().any(|e| matches!(e, HostEvent::Clipboard { .. })) && ev.iter().any(|e| matches!(e, HostEvent::File { msg: DataMsg::FileEnd { id: 2 }, .. }))
 	})
 	.await;
+	// A piece that its file's end overtook still counts.
+	client.send_data(DataMsg::FileChunk { id: 2, index: 9, data: vec![3] });
+	until("the late piece", Duration::from_secs(5), || {
+		rig.host_events().iter().any(|e| matches!(e, HostEvent::File { msg: DataMsg::FileChunk { id: 2, index: 9, .. }, .. }))
+	})
+	.await;
 	client.disconnect().await;
 	rig.host.stop().await;
 	let _ = std::fs::remove_dir_all(&folder);

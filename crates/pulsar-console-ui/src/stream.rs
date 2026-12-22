@@ -962,8 +962,8 @@ impl Ui {
 					value_row(s, "Split screen", &value, if st.split != 0 { TEXT } else { MUTED });
 				}
 				MRow::Files => {
-					let value = match self.app.received.last() {
-						Some(name) => format!("{} \u{00b7} {}", self.app.received.len(), name),
+					let value = match &self.app.received.last {
+						Some(name) => format!("{} \u{00b7} {}", self.app.received.count, name),
 						None => tr(l, "None").to_string(),
 					};
 					value_row(s, "Received files", &value, MUTED);

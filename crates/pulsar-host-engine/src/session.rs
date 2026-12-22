@@ -1005,6 +1005,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			on_file: Box::new({
 				let (host, ctx, allowed) = (host.clone(), ctx.clone(), allowed.clone());
 				// Uploads that began with control. One that loses it half way gets no end: never reported as received.
+				// An id stays after its end: the last pieces may come in behind it.
 				let mut open = std::collections::HashSet::new();
 				move |msg: DataMsg| {
 					let take = match &msg {
@@ -1017,7 +1018,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 							crate::files::refuse_upload(&ctx.out);
 							false
 						}
-						DataMsg::FileEnd { id } => open.remove(id) && allowed(),
+						DataMsg::FileEnd { id } => open.contains(id) && allowed(),
 						DataMsg::FileChunk { id, .. } => {
 							if !allowed() {
 								open.remove(id);

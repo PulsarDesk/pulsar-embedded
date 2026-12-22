@@ -29,6 +29,22 @@ fn notify(text: &str) {
 	unsafe { pulsar_notify(c.as_ptr()) };
 }
 
+/// A notification, unless the app is on screen: it shows these things itself.
+fn toast(current: &crate::terminal::Current, text: &str) {
+	if current.lock().unwrap().is_none() {
+		notify(text);
+	}
+}
+
+/// Uploads have no answer of their own: the sender reads it in the chat.
+fn refuse_file(host: &std::sync::Weak<Mutex<Option<Host>>>, session: u64, why: &str) {
+	if let Some(host) = host.upgrade() {
+		if let Some(host) = host.lock().unwrap().as_ref() {
+			host.say(session, pulsar_client_engine::pulsar_core::service::DataMsg::Chat(why.into()));
+		}
+	}
+}
+
 fn group(id: u32) -> String {
 	format!("{:03} {:03} {:03}", id / 1_000_000, id / 1000 % 1000, id % 1000)
 }
@@ -117,7 +133,8 @@ struct Status {
 	relay_auth: Option<bool>,
 	/// The chat with the connected device, the files it sent and the ones coming in.
 	chat: Vec<pulsar_console_ui::ChatLine>,
-	received: Vec<String>,
+	received: pulsar_console_ui::Received,
+	received_notices: crate::received::Notices,
 	files: crate::received::Incoming,
 	blocked: bool,
 }
@@ -249,13 +266,12 @@ impl HostManager {
 	fn events(&self) -> EventSink {
 		let (status, current, host) = (self.status.clone(), self.current.clone(), Arc::downgrade(&self.host));
 		Arc::new(move |ev: HostEvent| {
-			log!("{ev:?}");
+			// Not the files: printing their pieces would cost far more than writing them (`received` logs each file).
+			if !matches!(ev, HostEvent::File { .. }) {
+				log!("{ev:?}");
+			}
 			// With the app on screen its home screen says all of this: no toasts over it.
-			let notify = |text: &str| {
-				if current.lock().unwrap().is_none() {
-					notify(text);
-				}
-			};
+			let notify = |text: &str| toast(&current, text);
 			let mut st = status.lock().unwrap();
 			match ev {
 				HostEvent::Listening { port } => {
@@ -301,7 +317,7 @@ impl HostManager {
 					} else {
 						st.session = Some(entry);
 						st.chat.clear();
-						st.received.clear();
+						st.received = Default::default();
 						st.blocked = peer.blocked;
 					}
 				}
@@ -336,29 +352,53 @@ impl HostManager {
 				// No clipboard on a PS5: the text shows in the chat.
 				HostEvent::Clipboard { text, .. } => st.chat.push(pulsar_console_ui::ChatLine { mine: false, text }),
 				HostEvent::File { session, msg } => {
+					use crate::received::Outcome;
 					use pulsar_client_engine::pulsar_core::service::DataMsg;
-					let refused = match msg {
-						DataMsg::FileBegin { id, name, size, .. } => st.files.begin(session, id, &name, size, std::path::Path::new(DIR)),
-						DataMsg::FileChunk { id, data, .. } => st.files.chunk(session, id, &data),
+					let outcome = match msg {
+						DataMsg::FileBegin { id, name, size, chunks } => {
+							st.files.begin(session, id, &name, size, chunks, std::path::Path::new(DIR))
+						}
+						DataMsg::FileChunk { id, index, data } => st.files.chunk(session, id, index, &data),
 						DataMsg::FileEnd { id } => {
-							if let Some(name) = st.files.end(session, id) {
-								notify(&format!("Pulsar: received {name}"));
-								st.received.push(name);
+							let outcome = st.files.end(session, id);
+							if st.files.waiting(session, id) {
+								// Some of its pieces are late, or lost.
+								let (status, current, host) = (status.clone(), current.clone(), host.clone());
+								tokio::spawn(async move {
+									loop {
+										tokio::time::sleep(crate::received::LATE).await;
+										let mut st = status.lock().unwrap();
+										let outcome = st.files.overdue(session, id);
+										if let Outcome::Refused(why) = outcome {
+											drop(st);
+											toast(&current, &format!("Pulsar: {why}"));
+											refuse_file(&host, session, why);
+											return;
+										}
+										if !st.files.waiting(session, id) {
+											return;
+										}
+									}
+								});
 							}
-							None
+							outcome
 						}
-						_ => None,
+						_ => Outcome::Going,
 					};
-					// Uploads have no answer of their own: the sender reads it in the chat. After `status` is free:
-					// others take the host first.
-					if let Some(why) = refused {
-						notify(&format!("Pulsar: {why}"));
-						drop(st);
-						if let Some(host) = host.upgrade() {
-							if let Some(host) = host.lock().unwrap().as_ref() {
-								host.say(session, DataMsg::Chat(why.into()));
+					match outcome {
+						Outcome::Received(name) => {
+							if let Some(text) = st.received_notices.received(&name) {
+								notify(&text);
 							}
+							st.received.add(name);
 						}
+						Outcome::Refused(why) => {
+							notify(&format!("Pulsar: {why}"));
+							// After `status` is free: others take the host first.
+							drop(st);
+							refuse_file(&host, session, why);
+						}
+						Outcome::Going => {}
 					}
 				}
 				_ => {}
@@ -770,7 +810,7 @@ impl HostControl for HostManager {
 		self.status.lock().unwrap().chat.clone()
 	}
 
-	fn received(&self) -> Vec<String> {
+	fn received(&self) -> pulsar_console_ui::Received {
 		self.status.lock().unwrap().received.clone()
 	}
 

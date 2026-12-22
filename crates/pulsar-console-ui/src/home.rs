@@ -913,7 +913,7 @@ impl Ui {
 		};
 		// The connected device's latest message, or the files it sent, instead.
 		let from_peer = matches!(&self.app.host, HostState::Running { session: Some(_), .. });
-		let sub = match (self.app.host_chat.last().filter(|c| !c.mine), self.app.host_received.last()) {
+		let sub = match (self.app.host_chat.last().filter(|c| !c.mine), &self.app.host_received.last) {
 			(Some(c), _) if from_peer => format!("\u{201c}{}\u{201d}", c.text),
 			(None, Some(f)) if from_peer => trf(l, "Received {}", &[f]),
 			_ => sub,

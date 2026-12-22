@@ -39,8 +39,11 @@ See the README's "Known limitations".
 - Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
   request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
   first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.
-- Received files (`ps5/host/src/received.rs`): 10 GB, 1000 files, 2 GB of storage stay free. A refused sender reads
-  why in the chat.
+- Received files (`ps5/host/src/received.rs`): no limit on size or number (people copy whole games). Refused only when
+  a file does not fit the free storage (counting what active transfers still bring) or cannot be written; the sender
+  reads why in the chat. A slow or paused transfer stays while its sender is connected. Pieces travel as datagrams
+  without a resend: each is written where its index says, and a file with a lost piece is deleted and the sender told
+  to send it again. Folders arrive flat: the wire carries only the file's name.
 - File manager: `/data/pulsar-ps5` is hidden; received files are the top folder `received`.
 
 ## 2026-12-04: watch-only sessions (desktop issue #19; untested on the console)

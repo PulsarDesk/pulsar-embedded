@@ -109,8 +109,8 @@ pub trait HostControl: Send + Sync + 'static {
 	fn chat(&self) -> Vec<pulsar_console_ui::ChatLine> {
 		Vec::new()
 	}
-	fn received(&self) -> Vec<String> {
-		Vec::new()
+	fn received(&self) -> pulsar_console_ui::Received {
+		Default::default()
 	}
 	/// The highest bitrate sent (Mbit/s, 0 = automatic) and whether the sound goes along; for the next session.
 	fn set_hosting(&self, _max_mbps: u32, _audio: bool) {}
@@ -1134,7 +1134,7 @@ struct Brain {
 	launch: Option<String>,
 	/// The session's chat and the files the host sent (shown in the stream menu).
 	chat: Vec<pulsar_console_ui::ChatLine>,
-	received: Vec<String>,
+	received: pulsar_console_ui::Received,
 	files: crate::received::Incoming,
 	/// The relay asked this client for a password (`Some(wrong)`), from a connection attempt.
 	client_relay_ask: Option<bool>,
@@ -1304,9 +1304,19 @@ fn error_text(e: &ClientError) -> String {
 
 impl Brain {
 	/// A file the streamed host sends was refused: the host reads why in the chat.
-	fn refuse_file(&self, why: Option<&'static str>) {
-		if let (Some(why), Conn::Live { client, .. }) = (why, &self.conn) {
-			client.send_data(DataMsg::Chat(why.into()));
+	fn file_outcome(&mut self, outcome: crate::received::Outcome) {
+		use crate::received::Outcome;
+		match outcome {
+			Outcome::Received(name) => {
+				log!("client: received a file: {name}");
+				self.received.add(name);
+			}
+			Outcome::Refused(why) => {
+				if let Conn::Live { client, .. } = &self.conn {
+					client.send_data(DataMsg::Chat(why.into()));
+				}
+			}
+			Outcome::Going => {}
 		}
 	}
 
@@ -2334,19 +2344,17 @@ impl Brain {
 						log!("client: chat from the host ({} chars)", text.len());
 						self.chat.push(pulsar_console_ui::ChatLine { mine: false, text });
 					}
-					ClientEvent::Data(DataMsg::FileBegin { id, name, size, .. }) => {
-						let refused = self.files.begin(0, id, &name, size, &self.opts.dir);
-						self.refuse_file(refused);
+					ClientEvent::Data(DataMsg::FileBegin { id, name, size, chunks }) => {
+						let outcome = self.files.begin(0, id, &name, size, chunks, &self.opts.dir);
+						self.file_outcome(outcome);
 					}
-					ClientEvent::Data(DataMsg::FileChunk { id, data, .. }) => {
-						let refused = self.files.chunk(0, id, &data);
-						self.refuse_file(refused);
+					ClientEvent::Data(DataMsg::FileChunk { id, index, data }) => {
+						let outcome = self.files.chunk(0, id, index, &data);
+						self.file_outcome(outcome);
 					}
 					ClientEvent::Data(DataMsg::FileEnd { id }) => {
-						if let Some(name) = self.files.end(0, id) {
-							log!("client: received a file: {name}");
-							self.received.push(name);
-						}
+						let outcome = self.files.end(0, id);
+						self.file_outcome(outcome);
 					}
 					ClientEvent::HostError(text) => {
 						log!("client: the host says: {text}");
@@ -2424,7 +2432,7 @@ impl Brain {
 					self.display_sel = 0;
 				}
 				self.chat.clear();
-				self.received.clear();
+				self.received = Default::default();
 				// A saved host's password goes along unless one was typed.
 				let password = password.or_else(|| self.saved.iter().find(|h| h.id == id).and_then(|h| h.password.clone()));
 				self.target = Attempt { id, password: password.unwrap_or_default(), totp: String::new(), save };
@@ -3615,6 +3623,13 @@ impl Brain {
 		for action in self.ui.take_actions() {
 			self.on_action(action);
 		}
+		if matches!(self.conn, Conn::Live { .. }) {
+			if let Some(why) = self.files.all_overdue() {
+				self.file_outcome(crate::received::Outcome::Refused(why));
+			}
+		} else {
+			self.files.forget(0);
+		}
 		if self.paired_at.elapsed() >= Duration::from_secs(3) {
 			self.paired = self.host.paired_devices();
 			self.settings.relay_signed_in = self.host.relay_signed_in()
@@ -3722,7 +3737,7 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 		pending_splits: (0, Vec::new()),
 		split_shown: [0; 4],
 		chat: Vec::new(),
-		received: Vec::new(),
+		received: Default::default(),
 		files: crate::received::Incoming::default(),
 		client_relay_ask: None,
 		relay_watch: watch_relay(effective_relay(&settings)),
