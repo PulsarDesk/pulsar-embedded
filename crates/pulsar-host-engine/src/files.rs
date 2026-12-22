@@ -43,13 +43,29 @@ impl Denied {
 }
 
 /// A file or folder whatever its path: the same through a second mount, which has another device number but passes on the
-/// rest, and through a hard link. The time it was made tells it from another file system's file with that number.
-type Id = (u64, Option<std::time::SystemTime>);
+/// rest, and through a hard link.
+#[derive(Clone, Copy, Debug)]
+struct Id {
+	ino: u64,
+	dev: u64,
+	/// Tells it from another file system's file with that number: the time it was made. Many file systems (a drive's)
+	/// have none, or the same one for all: the last change then, and that this is what it is.
+	stamp: (bool, i64, i64),
+}
+
+impl PartialEq for Id {
+	fn eq(&self, other: &Self) -> bool {
+		self.ino == other.ino && (self.dev == other.dev || self.stamp == other.stamp)
+	}
+}
 
 #[cfg(unix)]
 fn id(path: &Path) -> Option<Id> {
 	use std::os::unix::fs::MetadataExt;
-	std::fs::symlink_metadata(path).ok().map(|m| (m.ino(), m.created().ok()))
+	let m = std::fs::symlink_metadata(path).ok()?;
+	let made = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).filter(|t| !t.is_zero());
+	let stamp = made.map_or((false, m.ctime(), m.ctime_nsec()), |t| (true, t.as_secs() as i64, t.subsec_nanos() as i64));
+	Some(Id { ino: m.ino(), dev: m.dev(), stamp })
 }
 
 #[cfg(not(unix))]
@@ -386,5 +402,17 @@ mod tests {
 		}
 		assert!(!roots.allows(&own) && !roots.allows(&dir.join("data/games/link")) && !roots.allows(&dir));
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Folders of file systems that keep no birth time (as many a drive's) often have the same number: both of these
+	/// are number 1. Only one of them is private.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn another_file_systems_folder_with_the_same_number_is_not_denied() {
+		let roots = FsRoots(vec![("all".into(), "/".into())], vec!["/proc".into()]);
+		assert!(roots.resolve("all/proc").is_none());
+		if id(Path::new("/proc")).map(|i| i.ino) == id(Path::new("/sys")).map(|i| i.ino) {
+			assert!(roots.resolve("all/sys").is_some());
+		}
 	}
 }
