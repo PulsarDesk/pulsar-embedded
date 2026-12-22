@@ -63,6 +63,7 @@ impl FileCopy {
 
 /// Why a copy stands, for the person at this console.
 fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
+	let paused = matches!(c.state, CopyState::Paused(_));
 	tr(
 		l,
 		match (r, c.outgoing) {
@@ -75,6 +76,11 @@ fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
 			(CopyReason::NoSpace, true) => "Not enough free space on the other device.",
 			(CopyReason::Disk, false) => "This PS5 could not save the files.",
 			(CopyReason::Disk, true) => "The other device could not save the files.",
+			(CopyReason::ReadOnly, _) => "Not copied: nothing can be saved in this folder of the PS5.",
+			(CopyReason::NoFolder, _) if paused => "The folder is gone. Put it back, then continue.",
+			(CopyReason::NoFolder, _) => "Not copied: this PS5 has no such folder.",
+			(CopyReason::NoDrive, _) if paused => "The drive is not connected. Connect it again, then continue.",
+			(CopyReason::NoDrive, _) => "Not copied: the drive is not connected.",
 			(CopyReason::Refused, _) => "The files were not accepted.",
 			(CopyReason::Busy, _) => "Too many copies at once. Try again later.",
 			(CopyReason::Gone, _) => "The files are not there any more.",
@@ -237,7 +243,22 @@ impl Ui {
 }
 
 fn peer(l: Language, c: &FileCopy) -> String {
+	if !c.folder.is_empty() {
+		return trf(l, "From {} to {}", &[&c.peer, &ending(&c.folder)]);
+	}
 	trf(l, if c.outgoing { "To {}" } else { "From {}" }, &[&c.peer])
+}
+
+/// The end of a long path says more than its start.
+fn ending(path: &str) -> String {
+	const MOST: usize = 28;
+	let n = path.chars().count();
+	if n <= MOST {
+		return path.into();
+	}
+	let end: String = path.chars().skip(n - MOST).collect();
+	// From a folder on, when there is one.
+	format!("\u{2026}{}", end.find('/').map_or(&end[..], |i| &end[i..]))
 }
 
 pub(crate) fn draw_copies(s: &mut Scene, list: &CopyList, app: &AppState) -> Option<FocusTarget> {
@@ -250,7 +271,7 @@ pub(crate) fn draw_copies(s: &mut Scene, list: &CopyList, app: &AppState) -> Opt
 	let r = R::new((SW - w) / 2, (SH - h) / 2 - 20, w, h);
 	panel(s, r);
 	s.text_fit(r.x + pad, r.y + pad + 38, Face::Display, T_HEAD, TEXT, tr(l, "Files"), w - 2 * pad);
-	let body = trf(l, "Received files are saved in {}.", &[&app.received_dir]);
+	let body = trf(l, "Without a chosen folder, files are saved in {}.", &[&app.received_dir]);
 	s.text_fit(r.x + pad, r.y + pad + 84, Face::Body, T_SMALL, MUTED, &body, w - 2 * pad);
 	let y0 = r.y + pad + 44 + 46 + 30;
 	if copies.is_empty() {
@@ -267,7 +288,7 @@ pub(crate) fn draw_copies(s: &mut Scene, list: &CopyList, app: &AppState) -> Opt
 		s.rrect(row, 18, if i == sel { SURFACE3 } else { SURFACE });
 		let (x, tw) = (row.x + 28, row.w - 56);
 		// The name and, at the right, whose it is.
-		let who = s.fonts.fit(Face::Body, T_SMALL, &peer(l, c), tw / 3);
+		let who = s.fonts.fit(Face::Body, T_SMALL, &peer(l, c), if c.folder.is_empty() { tw / 3 } else { tw * 3 / 5 });
 		let ww = s.measure(Face::Body, T_SMALL, &who);
 		s.text(row.right() - 28 - ww, row.y + 42, Face::Body, T_SMALL, MUTED, &who);
 		s.text_fit(x, row.y + 42, Face::Strong, T_BODY, TEXT, &c.name, tw - ww - 32);
@@ -324,6 +345,16 @@ mod tests {
 		assert_eq!(c.percent().as_deref(), Some("100 %"));
 		(c.state, c.bytes_total) = (CopyState::Running, None);
 		assert_eq!(c.percent(), None, "the sender still counts");
+	}
+
+	#[test]
+	fn a_long_folder_keeps_its_end() {
+		assert_eq!(ending("/data/homebrew"), "/data/homebrew");
+		let long = ending("/mnt/usb0/a folder with a long name/another folder/homebrew");
+		assert_eq!(long, "\u{2026}/another folder/homebrew");
+		assert!(ending(&"\u{448}".repeat(200)).chars().count() <= 29);
+		let c = FileCopy { peer: "Laptop".into(), folder: "/mnt/usb0".into(), ..Default::default() };
+		assert_eq!(peer(Language::English, &c), "From Laptop to /mnt/usb0");
 	}
 
 	#[test]

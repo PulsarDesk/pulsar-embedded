@@ -1326,6 +1326,8 @@ pub struct FileCopy {
 	/// The other device, by its name.
 	pub peer: String,
 	pub outgoing: bool,
+	/// The folder it is saved in ("": not known, or `outgoing`).
+	pub folder: String,
 	/// With a device connected to this console's host; else with the host this console streams from.
 	pub hosting: bool,
 	pub state: CopyState,
@@ -1361,6 +1363,12 @@ pub enum CopyReason {
 	NoControl,
 	NoSpace,
 	Refused,
+	/// The folder the other device chose here cannot be written to.
+	ReadOnly,
+	/// That folder is not there.
+	NoFolder,
+	/// The drive that folder is on is not connected.
+	NoDrive,
 	Busy,
 	Disk,
 	Gone,

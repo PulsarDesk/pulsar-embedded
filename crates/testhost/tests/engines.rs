@@ -16,7 +16,7 @@ use pulsar_client_engine::{
 	button, AudioFrame, AudioQuality, Client, ClientConfig, ClientError, ClientEvent, ConnectParams, EndReason, GamepadKind,
 	GamepadState, MediaSink, Target, VideoFrame,
 };
-use pulsar_host_engine::{AudioSource, Backends, BusyPolicy, Codec, DropFilter, Feedback, Host, HostConfig, HostEvent, HostExtras};
+use pulsar_host_engine::{AudioSource, Backends, BusyPolicy, Codec, DropFilter, Feedback, Host, HostConfig, HostEvent, HostExtras, Place, Trouble};
 use pulsar_rtp::annexb::{self, ParamSets};
 use testhost::{FileVideoSource, LogInput, SilentAudio, SourceLog, OPUS_SILENCE_10MS_STEREO};
 
@@ -89,18 +89,32 @@ struct RigOptions {
 struct HostCopies {
 	transfers: Arc<Mutex<HashMap<u64, Transfers>>>,
 	status: Arc<Mutex<Vec<Status>>>,
+	places: Arc<Mutex<Vec<(String, Place)>>>,
+	/// Every folder is on another file system while this is set.
+	unplugged: Arc<AtomicBool>,
+	drives: Vec<PathBuf>,
 }
 
 impl HostCopies {
 	fn extras(&self, dir: &Path) -> pulsar_host_engine::Copies {
-		let (transfers, status) = (self.transfers.clone(), self.status.clone());
+		let (transfers, status, places, unplugged) = (self.transfers.clone(), self.status.clone(), self.places.clone(), self.unplugged.clone());
 		pulsar_host_engine::Copies {
 			state_dir: dir.join("host-transfers"),
 			received: dir.join("received"),
 			file_mode: Some(0o755),
 			on_start: Arc::new(move |s, _, t| drop(transfers.lock().unwrap().insert(s, t))),
-			on_status: Arc::new(move |_, s| status.lock().unwrap().push(s)),
+			drives: self.drives.clone(),
+			volume: Arc::new(move |p| if unplugged.load(Ordering::SeqCst) { None } else { pulsar_host_engine::volume_of(p) }),
+			on_status: Arc::new(move |_, s, p| {
+				places.lock().unwrap().push((s.id.clone(), p));
+				status.lock().unwrap().push(s);
+			}),
 		}
+	}
+
+	/// Where the copy goes, as last told.
+	fn place(&self, id: &str) -> Place {
+		self.places.lock().unwrap().iter().rev().find(|(i, _)| i == id).map(|(_, p)| p.clone()).unwrap_or_default()
 	}
 
 	fn has(&self, f: impl Fn(&Status) -> bool) -> bool {
@@ -1193,16 +1207,27 @@ async fn copies_keep_to_the_shared_folders() {
 		assert_eq!(over(&id).unwrap().state, State::Failed(Reason::NotFound), "{path}");
 	}
 
-	// Named folders outside the received ones are not written to.
+	// Into any folder that is shared, never over what is there; nowhere else, and not into the received files instead.
 	let one = rig.dir.join("one.txt");
 	std::fs::write(&one, b"1").unwrap();
-	for dest in ["d/other", "../..", "/tmp", ""] {
+	std::fs::write(shared.join("other/one.txt"), b"before").unwrap();
+	for dest in ["d/other", "../..", "/tmp", "d/Game/secret", "d/none", ""] {
 		let id = t.send(vec![Source::path(&one)], dest);
 		until(dest, Duration::from_secs(20), || over(&id).is_some()).await;
+		let place = host.place(&id);
+		let (state, folder) = match dest {
+			"d/other" => (State::Done, Some(shared.join("other"))),
+			"" => (State::Done, Some(rig.dir.join("received"))),
+			_ => (State::Failed(Reason::Refused), None),
+		};
+		assert_eq!((over(&id).unwrap().state, place.trouble), (state, folder.is_none().then_some(Trouble::NoFolder)), "{dest}");
+		assert!(folder.is_none() || folder.as_ref().and_then(|f| f.canonicalize().ok()) == place.folder.and_then(|f| f.canonicalize().ok()), "{dest}");
 	}
-	let names: Vec<_> = tree(&rig.dir.join("received")).into_keys().collect();
-	assert_eq!(names.len(), 4, "never over one that is there: {names:?}");
-	assert!(tree(&shared.join("other")).is_empty());
+	assert_eq!(tree(&rig.dir.join("received")).len(), 1);
+	let other = tree(&shared.join("other"));
+	assert_eq!(other.len(), 2);
+	assert_eq!(other[Path::new("one.txt")].as_deref(), Some(&b"before"[..]));
+	assert_eq!(other[Path::new("one (1).txt")].as_deref(), Some(&b"1"[..]));
 
 	// The other way round: this is what a PS5 in the client's place gets.
 	let session = started(&rig)[0].session;
@@ -1215,6 +1240,254 @@ async fn copies_keep_to_the_shared_folders() {
 	until("the transfers are let go", Duration::from_secs(5), || copies.transfers.lock().unwrap().is_none()).await;
 	rig.host.stop().await;
 	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// Everything at the top of a copy is known when it is done (the PS5 makes it startable), and nothing else is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_top_items_of_a_copy_are_known() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let from = rig.dir.join("from");
+	let game = game(&from, 1);
+	for f in ["a.elf", "b.elf", "\u{443}.elf"] {
+		std::fs::write(from.join(f), f).unwrap();
+	}
+	for f in ["a.elf", "other.elf"] {
+		std::fs::write(shared.join(f), b"mine").unwrap();
+	}
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let sources = [from.join("a.elf"), game, from.join("b.elf"), from.join("\u{443}.elf")].map(Source::path).to_vec();
+	copies.get().send(sources, "d");
+	until("the copy", Duration::from_secs(60), || host.has(|s| s.state == State::Done)).await;
+	let done = host.status.lock().unwrap().last().cloned().unwrap();
+	let mut top = pulsar_host_engine::journal::top_items(&rig.dir.join("host-transfers"), &done);
+	top.sort();
+	let mut want = ["Game", "a (1).elf", "b.elf", "\u{443}.elf"].map(|n| shared.canonicalize().unwrap().join(n)).to_vec();
+	want.sort();
+	assert_eq!(top, want);
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// The target's file system counts for the free space, and a copy that does not fit writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn free_space_is_that_of_the_target() {
+	let target = PathBuf::from(format!("/dev/shm/pulsar-target-{}", std::process::id()));
+	if std::fs::create_dir_all(&target).is_err() {
+		return;
+	}
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), target.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	// A file with nothing in it takes no room here.
+	let big = rig.dir.join("big.pkg");
+	let size = transfer::free_space(&target).unwrap() + (1 << 30);
+	std::fs::File::create(&big).unwrap().set_len(size).unwrap();
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	copies.get().send(vec![Source::path(&big)], "d");
+	until("it does not fit", Duration::from_secs(20), || copies.has(|s| s.state == State::Paused(Reason::NoSpace))).await;
+	assert!(tree(&target).is_empty());
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&target);
+}
+
+/// The drive is pulled out in the middle: the copy stops and says why, does not go on beside it, and goes on when it is
+/// back, also after a restart. What had not reached the drive is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_waits_for_its_drive() {
+	let host = HostCopies::default();
+	let shared = scratch();
+	let options = || {
+		let mut o = RigOptions::new(Codec::H264);
+		o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec![]));
+		o.copies = Some(host.clone());
+		o
+	};
+	let Some(mut rig) = rig(options()).await else { return };
+	let from = game(&rig.dir.join("from"), 150);
+	let connect = |rig: &Rig, copies: &ClientCopies| {
+		let mut p = rig.params();
+		p.copies = Some(copies.params(&rig.dir));
+		(rig.client_config("a.key"), p)
+	};
+	let copies = ClientCopies::default();
+	let (c, p) = connect(&rig, &copies);
+	let client = Client::connect(&c, p, Box::new(Rec::default())).await.unwrap();
+	let id = copies.get().send(vec![Source::path(&from)], "d");
+	let bytes = || host.status.lock().unwrap().last().map_or(0, |s| s.bytes);
+	until("some of it", Duration::from_secs(60), || bytes() > 30 << 20).await;
+	let stands = |s: &Status| matches!(s.state, State::Paused(_));
+
+	host.unplugged.store(true, Ordering::SeqCst);
+	until("it stops", Duration::from_secs(5), || host.has(stands)).await;
+	assert_eq!(host.place(&id), Place { folder: Some(shared.canonicalize().unwrap()), trouble: Some(Trouble::NoDrive) });
+	until("its user hears it", Duration::from_secs(5), || copies.has(stands)).await;
+	// The last megabytes never reached the drive, though the journal has them.
+	let part = std::fs::read_dir(&shared).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "part")).expect("a half file next to its target");
+	let len = std::fs::metadata(&part).unwrap().len();
+	std::fs::File::options().write(true).open(&part).unwrap().set_len(len - (10 << 20)).unwrap();
+
+	// Continue without the drive, twice: it stands again, nothing is written.
+	// (While it still runs over there, "continue" does nothing: both sides have to know.)
+	for _ in 0..2 {
+		host.status.lock().unwrap().clear();
+		copies.status.lock().unwrap().clear();
+		copies.get().resume(&id);
+		until("it stands again", Duration::from_secs(10), || host.has(stands) && copies.has(stands)).await;
+		assert!(!host.has(|s| s.state == State::Running));
+		assert_eq!(host.place(&id).trouble, Some(Trouble::NoDrive));
+		assert_eq!(std::fs::metadata(&part).unwrap().len(), len - (10 << 20));
+	}
+	// The app restarts: the target is still known.
+	client.disconnect().await;
+	host.transfers.lock().unwrap().clear();
+	rig = restart(rig, options()).await;
+	let state = rig.dir.join("host-transfers");
+	let peer = transfer::stored(&state)[0].peer.clone();
+	assert_eq!(pulsar_host_engine::copies::stored_folder(&state)(&peer, &id), Some(shared.canonicalize().unwrap()));
+	let copies = ClientCopies::default();
+	let (c, p) = connect(&rig, &copies);
+	let client = Client::connect(&c, p, Box::new(Rec::default())).await.unwrap();
+	host.status.lock().unwrap().clear();
+	copies.get().resume(&id);
+	until("it stands after the restart", Duration::from_secs(20), || host.has(stands) && copies.has(stands)).await;
+
+	host.unplugged.store(false, Ordering::SeqCst);
+	host.status.lock().unwrap().clear();
+	copies.get().resume(&id);
+	until("the rest", Duration::from_secs(120), || host.has(|s| s.state == State::Done)).await;
+	assert!(tree(&from) == tree(&shared.join("Game")), "whole, without a hole where the lost part was");
+	assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1, "one folder, no rest");
+	assert!(tree(&rig.dir.join("received")).is_empty());
+	assert_eq!(pulsar_host_engine::copies::stored_folder(&state)(&peer, &id), None, "forgotten when it is over");
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// The same with a real mount that goes and leaves its empty, writable mount point:
+/// `unshare -rm cargo test -p testhost --test engines -- --ignored a_real_drive`.
+#[cfg(target_os = "linux")]
+#[ignore = "needs the right to mount"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_drive_is_pulled_out() {
+	let run = |cmd: &str, args: &[&str]| assert!(std::process::Command::new(cmd).args(args).status().unwrap().success(), "{cmd} {args:?}");
+	let mnt = scratch();
+	let (drive, usb) = (mnt.join("drive"), mnt.join("usb0"));
+	let (d, u) = (drive.display().to_string(), usb.display().to_string());
+	std::fs::create_dir_all(&drive).unwrap();
+	std::fs::create_dir_all(&usb).unwrap();
+	run("mount", &["-t", "tmpfs", "-o", "size=900m", "none", &d]);
+	run("mount", &["--bind", &d, &u]);
+	let host = HostCopies { drives: vec![mnt.join("usb")], ..HostCopies::default() };
+	let mut o = RigOptions::new(Codec::H264);
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("mnt".into(), mnt.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let from = rig.dir.join("from/Game");
+	// Small files: each would be made anew in the mount point.
+	std::fs::create_dir_all(&from).unwrap();
+	for i in 0..6000 {
+		std::fs::write(from.join(format!("{i}.bin")), vec![i as u8; 40_000]).unwrap();
+	}
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let id = copies.get().send(vec![Source::path(&from)], "mnt/usb0");
+	until("some of it", Duration::from_secs(60), || host.status.lock().unwrap().last().is_some_and(|s| s.bytes > 20 << 20)).await;
+	run("umount", &["-l", &u]);
+	until("it stops", Duration::from_secs(5), || host.has(|s| matches!(s.state, State::Paused(_)))).await;
+	assert_eq!(host.place(&id).trouble, Some(Trouble::NoDrive));
+	let beside = || tree(&usb).values().filter(|f| f.as_ref().is_some_and(|f| !f.is_empty())).count();
+	assert_eq!(beside(), 0, "nothing beside the drive");
+	// (While it still runs over there, "continue" does nothing.)
+	until("its user hears it", Duration::from_secs(5), || copies.has(|s| matches!(s.state, State::Paused(_)))).await;
+	host.status.lock().unwrap().clear();
+	copies.status.lock().unwrap().clear();
+	copies.get().resume(&id);
+	let stands = |s: &Status| matches!(s.state, State::Paused(_));
+	until("it stands again", Duration::from_secs(10), || host.has(stands) && copies.has(stands)).await;
+	assert!(tree(&usb).is_empty(), "{:?}", tree(&usb).keys().collect::<Vec<_>>());
+	// Another one is refused at once.
+	let other = copies.get().send(vec![Source::path(from.join("0.bin"))], "mnt/usb0");
+	until("refused", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Failed(Reason::Refused))).await;
+	assert_eq!(host.place(&other).trouble, Some(Trouble::NoDrive));
+
+	run("mount", &["--bind", &d, &u]);
+	host.status.lock().unwrap().clear();
+	copies.get().resume(&id);
+	until("the rest", Duration::from_secs(120), || host.has(|s| s.state == State::Done)).await;
+	assert!(tree(&from) == tree(&usb.join("Game")));
+	run("mount", &["-o", "remount,bind,ro", &u]);
+	let other = copies.get().send(vec![Source::path(from.join("0.bin"))], "mnt/usb0");
+	until("read-only", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Failed(Reason::Refused))).await;
+	assert_eq!(host.place(&other).trouble, Some(Trouble::ReadOnly));
+	client.disconnect().await;
+	rig.host.stop().await;
+	run("umount", &["-l", &u]);
+	run("umount", &["-l", &d]);
+	let _ = std::fs::remove_dir_all(&mnt);
+}
+
+/// Cancelled while the drive is out: nothing of the copy is on it once it is back and somebody copies again.
+/// `unshare -rm cargo test -p testhost --test engines -- --ignored a_copy_cancelled`.
+#[cfg(target_os = "linux")]
+#[ignore = "needs the right to mount"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_cancelled_without_its_drive_leaves_nothing_on_it() {
+	let run = |cmd: &str, args: &[&str]| assert!(std::process::Command::new(cmd).args(args).status().unwrap().success(), "{cmd} {args:?}");
+	let mnt = scratch();
+	let (drive, usb) = (mnt.join("drive"), mnt.join("usb0"));
+	let (d, u) = (drive.display().to_string(), usb.display().to_string());
+	std::fs::create_dir_all(&drive).unwrap();
+	std::fs::create_dir_all(&usb).unwrap();
+	run("mount", &["-t", "tmpfs", "-o", "size=900m", "none", &d]);
+	run("mount", &["--bind", &d, &u]);
+	let host = HostCopies { drives: vec![mnt.join("usb")], ..HostCopies::default() };
+	let mut o = RigOptions::new(Codec::H264);
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("mnt".into(), mnt.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { panic!("no recordings") };
+	let big = rig.dir.join("big.pkg");
+	std::fs::write(&big, vec![7u8; 400 << 20]).unwrap();
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let id = copies.get().send(vec![Source::path(&big)], "mnt/usb0");
+	until("some of it", Duration::from_secs(60), || host.status.lock().unwrap().last().is_some_and(|s| s.bytes > 20 << 20)).await;
+	run("umount", &["-l", &u]);
+	let stands = |s: &Status| matches!(s.state, State::Paused(_));
+	until("it stops", Duration::from_secs(5), || host.has(stands) && copies.has(stands)).await;
+	copies.get().cancel(&id);
+	until("given up", Duration::from_secs(10), || transfer::stored(&rig.dir.join("host-transfers")).is_empty()).await;
+	assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 1, "the half file cannot be reached");
+	run("mount", &["--bind", &d, &u]);
+	let one = rig.dir.join("one.txt");
+	std::fs::write(&one, b"1").unwrap();
+	copies.get().send(vec![Source::path(&one)], "mnt/usb0");
+	until("the next one", Duration::from_secs(20), || host.has(|s| s.state == State::Done)).await;
+	assert_eq!(tree(&drive).into_keys().collect::<Vec<_>>(), [PathBuf::from("one.txt")]);
+	client.disconnect().await;
+	rig.host.stop().await;
+	run("umount", &["-l", &u]);
+	run("umount", &["-l", &d]);
+	let _ = std::fs::remove_dir_all(&mnt);
 }
 
 /// A client without the transfers (`ConnectParams::copies`), as every Pulsar before them.

@@ -6,14 +6,12 @@
 //! While a client has no control it gets nothing, and is told so (see [`no_control`]).
 //!
 //! That is how older clients download. Newer ones, and everything a client sends, use pulsar-core's file transfers
-//! (`pulsar_core::transfer`): [`Copies`] says where they keep their state and what they may touch.
+//! (`pulsar_core::transfer`), see [`crate::copies`]. Both go by the same folders.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use pulsar_core::service::{DataMsg, FsEntry};
-use pulsar_core::transfer::{Config, Source, Status, Transfers};
-use pulsar_core::Session;
+use pulsar_core::transfer::Source;
 use tokio::sync::mpsc::Sender;
 
 /// One datagram per message, JSON-encoded bytes: 2 KiB of file per chunk keeps a chunk well under the UDP
@@ -23,59 +21,112 @@ const CHUNK: usize = 2048;
 const LIST_BUDGET: usize = 48 * 1024;
 const LIST_MAX: usize = 500;
 
-/// The folders a client may browse: (name shown at the top, real path), and paths inside them it may never see
-/// (secrets: keys, passwords). A denied path and everything under it is left out of listings and refused, also
-/// where the same folders show up below another one (a sandbox mount, a backup). A root that itself lies inside
-/// a denied folder is shared on purpose.
+/// The folders a client may browse and copy into: (name shown at the top, real path), and paths inside them it may
+/// never see or write to (secrets: keys, passwords). A denied path and everything under it is left out of listings and
+/// refused, also where the same folders show up below another one (a sandbox mount, a backup), and whatever another
+/// mount, a link or other letter case calls it. A root that itself lies inside a denied folder is shared on purpose.
 #[derive(Clone, Debug, Default)]
 pub struct FsRoots(pub Vec<(String, PathBuf)>, pub Vec<PathBuf>);
 
-impl FsRoots {
-	/// The real path of the root `rel` starts with.
-	fn root(&self, rel: &str) -> Option<PathBuf> {
-		let first = rel.trim_matches('/').split('/').next()?;
-		let (_, root) = self.0.iter().find(|(name, _)| name == first)?;
-		std::fs::canonicalize(root).ok()
-	}
+/// What the clients of one root may not see: folder names in a row, and the files and folders themselves.
+struct Denied {
+	names: Vec<PathBuf>,
+	ids: Vec<Id>,
+}
 
-	/// `rel` as a real path inside its root, or `None` (unknown root, absolute path, escape, missing).
-	pub fn resolve(&self, rel: &str) -> Option<PathBuf> {
-		let root = self.root(rel)?;
-		let rest = Path::new(rel.trim_matches('/').split_once('/').map_or("", |(_, rest)| rest));
+impl Denied {
+	/// Is `real` one of them, or in one? `known`: a folder above it that is not.
+	fn hides(&self, known: &Path, real: &Path) -> bool {
+		self.names.iter().any(|d| holds(real, d))
+			|| real.ancestors().take_while(|p| *p != known).any(|p| id(p).is_some_and(|i| self.ids.contains(&i)))
+	}
+}
+
+/// A file or folder whatever its path: the same through a second mount, which has another device number but passes on the
+/// rest, and through a hard link.
+#[derive(Clone, Copy, Debug)]
+struct Id {
+	ino: u64,
+	dev: u64,
+	/// Tells it from another file system's file with that number: the time it was made. Many file systems (a drive's)
+	/// have none, or the same one for all: the last change then, and that this is what it is.
+	stamp: (bool, i64, i64),
+}
+
+impl PartialEq for Id {
+	fn eq(&self, other: &Self) -> bool {
+		self.ino == other.ino && (self.dev == other.dev || self.stamp == other.stamp)
+	}
+}
+
+#[cfg(unix)]
+fn id(path: &Path) -> Option<Id> {
+	use std::os::unix::fs::MetadataExt;
+	let m = std::fs::symlink_metadata(path).ok()?;
+	let made = m.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).filter(|t| !t.is_zero());
+	let stamp = made.map_or((false, m.ctime(), m.ctime_nsec()), |t| (true, t.as_secs() as i64, t.subsec_nanos() as i64));
+	Some(Id { ino: m.ino(), dev: m.dev(), stamp })
+}
+
+#[cfg(not(unix))]
+fn id(_path: &Path) -> Option<Id> {
+	None
+}
+
+impl FsRoots {
+	/// The real path of the root `rel` starts with, and the path below it.
+	fn root<'a>(&self, rel: &'a str) -> Option<(PathBuf, &'a Path)> {
+		let rel = rel.trim_matches('/');
+		let (first, rest) = rel.split_once('/').unwrap_or((rel, ""));
+		let (_, root) = self.0.iter().find(|(name, _)| name == first)?;
+		let rest = Path::new(rest);
 		if rest.components().any(|c| !matches!(c, Component::Normal(_))) {
 			return None;
 		}
-		let real = std::fs::canonicalize(root.join(rest)).ok()?;
-		(real.starts_with(&root) && !self.denied(&root, &real)).then_some(real)
+		Some((root.clone(), rest))
 	}
 
-	fn denied(&self, root: &Path, real: &Path) -> bool {
-		self.1.iter().any(|d| {
-			let hit = |d: &Path| holds(real, d) && !holds(root, d);
-			hit(d) || std::fs::canonicalize(d).is_ok_and(|d| hit(&d))
-		})
+	fn denied(&self, root: &Path) -> Denied {
+		let mut d = Denied { names: Vec::new(), ids: Vec::new() };
+		for path in &self.1 {
+			let real = std::fs::canonicalize(path).ok().filter(|_| path.is_absolute());
+			d.names.extend([Some(path.clone()), real.clone()].into_iter().flatten().filter(|p| !holds(root, p)));
+			// What is right in it too: a mount or a hard link of its own.
+			let inside = real.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten()).map(|e| e.path());
+			let ids = real.iter().cloned().chain(inside).filter(|p| !root.starts_with(p)).filter_map(|p| id(&p));
+			d.ids.extend(ids);
+		}
+		d
+	}
+
+	/// `rel` as a real path inside its root, or `None` (unknown root, absolute path, escape, missing, denied).
+	pub fn resolve(&self, rel: &str) -> Option<PathBuf> {
+		let (root, rest) = self.root(rel)?;
+		let root = std::fs::canonicalize(root).ok()?;
+		let real = std::fs::canonicalize(root.join(rest)).ok()?;
+		(real.starts_with(&root) && !self.denied(&root).hides(&root, &real)).then_some(real)
+	}
+
+	/// The path `rel` stands for, whether it is there or not. For messages only.
+	pub(crate) fn lexical(&self, rel: &str) -> Option<PathBuf> {
+		let (root, rest) = self.root(rel)?;
+		Some(if rest.as_os_str().is_empty() { root } else { root.join(rest) })
+	}
+
+	/// Is this real path (as [`FsRoots::resolve`] gave it once) still itself and open to clients?
+	pub(crate) fn allows(&self, real: &Path) -> bool {
+		std::fs::canonicalize(real).is_ok_and(|r| r == real)
+			&& self.0.iter().filter_map(|(_, root)| std::fs::canonicalize(root).ok()).any(|root| {
+				real.starts_with(&root) && !self.denied(&root).hides(&root, real)
+			})
 	}
 
 	/// What a client gets that asks for `rel`: the file, or the folder without the paths it may not see.
 	pub fn source(&self, rel: &str) -> Option<Source> {
 		let real = self.resolve(rel)?;
-		let root = self.root(rel)?;
 		// Looked up once: a folder may hold tens of thousands of files. (Links below it are never followed.)
-		let denied: Vec<PathBuf> = self
-			.1
-			.iter()
-			.flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
-			.flatten()
-			.filter(|d| !holds(&root, d))
-			.collect();
-		Some(Source::path(real).filter(move |p| !denied.iter().any(|d| holds(p, d))))
-	}
-
-	/// Where a client's files go: the folder it names when that is one below `received`, else `received` itself. A client
-	/// reads in all of the roots, but it only ever wrote there.
-	fn target(&self, received: &Path, dest: &str) -> PathBuf {
-		let inside = |p: &PathBuf| p.is_dir() && std::fs::canonicalize(received).is_ok_and(|r| p.starts_with(r));
-		self.resolve(dest).filter(inside).unwrap_or_else(|| received.to_path_buf())
+		let denied = self.denied(&std::fs::canonicalize(self.root(rel)?.0).ok()?);
+		Some(Source::path(&real).filter(move |p| !denied.hides(&real, p)))
 	}
 
 	/// The entries of `rel` (the roots for ""), folders first; empty when refused.
@@ -84,12 +135,14 @@ impl FsRoots {
 			return self.0.iter().map(|(name, _)| FsEntry { name: name.clone(), dir: true, size: 0, sentinel: false }).collect();
 		}
 		let Some(dir) = self.resolve(rel) else { return Vec::new() };
-		let root = self.root(rel).unwrap_or_default();
+		let Some(root) = self.root(rel).and_then(|(root, _)| std::fs::canonicalize(root).ok()) else { return Vec::new() };
+		let denied = self.denied(&root);
 		let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
 		let mut out: Vec<FsEntry> = rd
 			.filter_map(|e| e.ok())
 			.filter_map(|e| {
-				if self.denied(&root, &std::fs::canonicalize(e.path()).unwrap_or_else(|_| e.path())) {
+				let real = std::fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
+				if denied.hides(if real.starts_with(&dir) { &dir } else { &root }, &real) {
 					return None;
 				}
 				let md = std::fs::metadata(e.path()).ok()?;
@@ -106,9 +159,9 @@ impl FsRoots {
 	}
 }
 
-/// Whether the folders of `dir` appear in `path`, in a row.
+/// Whether the folders of `dir` appear in `path`, in a row (in any letter case: a drive may not tell them apart).
 fn holds(path: &Path, dir: &Path) -> bool {
-	let names = |p: &Path| p.components().filter(|c| matches!(c, Component::Normal(_))).map(|c| c.as_os_str().to_owned()).collect::<Vec<_>>();
+	let names = |p: &Path| p.components().filter(|c| matches!(c, Component::Normal(_))).map(|c| c.as_os_str().to_ascii_lowercase()).collect::<Vec<_>>();
 	let (path, dir) = (names(path), names(dir));
 	!dir.is_empty() && path.windows(dir.len()).any(|w| w == dir)
 }
@@ -136,50 +189,6 @@ fn cap(mut entries: Vec<FsEntry>) -> Vec<FsEntry> {
 		entries.push(FsEntry { name: format!("\u{2026} {more} more"), dir: false, size: 0, sentinel: true });
 	}
 	entries
-}
-
-/// File transfers with the clients (`HostExtras::copies`; none without it). A client needs control for them, asked all
-/// the time: taking it, or removing the device's pairing, stops them at once.
-#[derive(Clone)]
-pub struct Copies {
-	/// A private folder for what is needed to go on after a dropped connection or a restart.
-	pub state_dir: PathBuf,
-	/// Where the clients' files and folders are saved. Never over something that is there: they get another name.
-	pub received: PathBuf,
-	/// The permissions they get (`None`: the system's default).
-	pub file_mode: Option<u32>,
-	/// A session (its id) with this device (its key, hex) has its transfers from now on, until
-	/// [`crate::HostEvent::SessionEnded`]: drop them then.
-	pub on_start: Arc<dyn Fn(u64, String, Transfers) + Send + Sync>,
-	/// How a session's transfers go; from a thread of the transfer.
-	pub on_status: Arc<dyn Fn(u64, Status) + Send + Sync>,
-}
-
-impl Copies {
-	/// The transfers of an accepted session. `allowed`: the client has control.
-	pub(crate) async fn start(
-		&self,
-		session: &Session,
-		roots: Option<FsRoots>,
-		allowed: impl Fn() -> bool + Send + Sync + 'static,
-	) -> Transfers {
-		let sid = session.id();
-		let roots = Arc::new(roots.unwrap_or_default());
-		let mut config = Config::new(&self.state_dir);
-		config.allowed = Arc::new(allowed);
-		config.file_mode = self.file_mode;
-		config.accept = {
-			let (roots, received) = (roots.clone(), self.received.clone());
-			Arc::new(move |offer| Ok(roots.target(&received, &offer.dest)))
-		};
-		config.resolve = Arc::new(move |path| roots.source(path));
-		let on_status = self.on_status.clone();
-		config.on_status = Arc::new(move |s| on_status(sid, s));
-		let transfers = Transfers::start(session, config).await;
-		let key = session.peer_pubkey().await.map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
-		(self.on_start)(sid, key, transfers.clone());
-		transfers
-	}
 }
 
 fn transfer_id() -> u32 {
@@ -355,6 +364,102 @@ mod tests {
 			}
 		}
 		assert!(chunks < 10, "{chunks}");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Whatever a private folder is called: a link, a hard link, another letter case, a second mount (which passes on the
+	/// number and the birth time of what it shows, as a hard link does).
+	#[cfg(unix)]
+	#[test]
+	fn no_other_name_leads_into_a_denied_folder() {
+		use std::os::unix::fs::symlink;
+		let dir = std::env::temp_dir().join(format!("pulsar-fs-alias-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let own = dir.join("data/app");
+		for d in ["received", "transfers"] {
+			std::fs::create_dir_all(own.join(d)).unwrap();
+		}
+		std::fs::write(own.join("identity.key"), b"secret").unwrap();
+		std::fs::create_dir_all(dir.join("data/games/App")).unwrap();
+		std::fs::create_dir_all(dir.join("mnt/usb0/PULSAR-APP/transfers")).unwrap();
+		symlink(&own, dir.join("data/games/link")).unwrap();
+		symlink(own.join("transfers"), dir.join("mnt/usb0/state")).unwrap();
+		std::fs::hard_link(own.join("identity.key"), dir.join("mnt/usb0/photo.png")).unwrap();
+		let roots = FsRoots(
+			vec![("data".into(), dir.join("data")), ("mnt".into(), dir.join("mnt")), ("received".into(), own.join("received"))],
+			vec![own.clone(), "pulsar-app".into()],
+		);
+		for p in [
+			"data/app", "data/app/transfers", "data/games/link", "data/games/link/transfers", "data/games/../app", "mnt/usb0/state",
+			"mnt/usb0/photo.png", "mnt/usb0/PULSAR-APP", "mnt/usb0/PULSAR-APP/transfers", "received/../transfers", "../data/app",
+		] {
+			assert!(roots.resolve(p).is_none() && roots.source(p).is_none(), "{p}");
+		}
+		assert!(roots.list("mnt/usb0").is_empty(), "{:?}", roots.list("mnt/usb0"));
+		for p in ["data", "data/games", "data/games/App", "mnt/usb0", "received"] {
+			let real = roots.resolve(p).unwrap_or_else(|| panic!("{p}"));
+			assert!(roots.allows(&real), "{p}");
+		}
+		assert!(!roots.allows(&own) && !roots.allows(&dir.join("data/games/link")) && !roots.allows(&dir));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Folders of file systems that keep no birth time (as many a drive's) often have the same number: both of these
+	/// are number 1. Only one of them is private.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn another_file_systems_folder_with_the_same_number_is_not_denied() {
+		let roots = FsRoots(vec![("all".into(), "/".into())], vec!["/proc".into()]);
+		assert!(roots.resolve("all/proc").is_none());
+		if id(Path::new("/proc")).map(|i| i.ino) == id(Path::new("/sys")).map(|i| i.ino) {
+			assert!(roots.resolve("all/sys").is_some());
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_second_mount_shows_the_same_file_and_another_drive_does_not() {
+		let a = Id { ino: 5, dev: 1, stamp: (true, 100, 7) };
+		assert_eq!(a, Id { dev: 2, ..a }, "nullfs passes on all but the device");
+		assert_eq!(a, Id { stamp: (true, 100, 8), ..a }, "changed in between");
+		assert_ne!(a, Id { dev: 2, stamp: (true, 200, 7), ..a });
+		assert_ne!(a, Id { dev: 2, stamp: (false, 100, 7), ..a }, "a time of another kind");
+		assert_ne!(a, Id { ino: 6, ..a });
+	}
+
+	/// `unshare -rm cargo test -p pulsar-host-engine -- --ignored mounted_again`
+	#[cfg(target_os = "linux")]
+	#[ignore = "needs the right to mount"]
+	#[test]
+	fn a_denied_folder_mounted_again_is_still_denied() {
+		let dir = std::env::temp_dir().join(format!("pulsar-fs-mount-{}", std::process::id()));
+		let own = dir.join("data/app");
+		for d in ["data/app/transfers/host", "data/homebrew", "mnt/data", "mnt/app", "mnt/state", "mnt/key", "mnt/usb0/games"] {
+			std::fs::create_dir_all(dir.join(d)).unwrap();
+		}
+		std::fs::write(own.join("identity.key"), b"secret").unwrap();
+		std::fs::write(dir.join("mnt/key/file"), b"").unwrap();
+		let bind = |from: &str, to: &str| {
+			let ok = std::process::Command::new("mount").arg("--bind").args([dir.join(from), dir.join(to)]).status().unwrap().success();
+			assert!(ok, "{from} {to}");
+		};
+		bind("data", "mnt/data");
+		bind("data/app", "mnt/app");
+		bind("data/app/transfers", "mnt/state");
+		bind("data/app/identity.key", "mnt/key/file");
+		let roots = FsRoots(vec![("data".into(), dir.join("data")), ("mnt".into(), dir.join("mnt"))], vec![own.clone()]);
+		for p in ["mnt/data/app", "mnt/data/app/transfers", "mnt/app", "mnt/app/transfers/host", "mnt/state", "mnt/state/host", "mnt/key/file"] {
+			assert!(roots.resolve(p).is_none(), "{p}");
+		}
+		let names = |p: &str| roots.list(p).into_iter().map(|e| e.name).collect::<Vec<_>>();
+		assert_eq!(names("mnt"), ["data", "key", "usb0"]);
+		assert!(names("mnt/key").is_empty());
+		for p in ["data/homebrew", "mnt/data/homebrew", "mnt/usb0/games"] {
+			assert!(roots.resolve(p).is_some(), "{p}");
+		}
+		for m in ["mnt/key/file", "mnt/state", "mnt/app", "mnt/data"] {
+			assert!(std::process::Command::new("umount").arg(dir.join(m)).status().unwrap().success());
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

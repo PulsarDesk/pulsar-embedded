@@ -1991,10 +1991,12 @@ dependencies = [
 name = "pulsar-host-engine"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pulsar-core",
  "pulsar-rtp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
 ]

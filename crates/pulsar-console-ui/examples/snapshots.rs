@@ -62,6 +62,7 @@ fn copies() -> std::sync::Arc<Vec<FileCopy>> {
 		key,
 		name: name.to_string(),
 		peer: String::from("Alex\u{2019}s Laptop"),
+		folder: String::from(if key == 1 { "/data/homebrew" } else { "/data/pulsar-ps5/received" }),
 		hosting: true,
 		state,
 		bytes,
@@ -76,9 +77,10 @@ fn copies() -> std::sync::Arc<Vec<FileCopy>> {
 		copy(1, "Elden Ring", CopyState::Running, 37_400_000_000, 98_300_000_000),
 		copy(2, "Screenshots", CopyState::Waiting, 0, 740_000_000),
 		copy(3, "The Witcher 3 Wild Hunt Complete Edition with all the extra content", CopyState::Paused(CopyReason::NoSpace), 21_000_000_000, 64_000_000_000),
+		FileCopy { folder: String::from("/mnt/usb0/PS5 games/homebrew/a folder deep down in it"), ..copy(8, "Horizon", CopyState::Paused(CopyReason::NoDrive), 21_000_000_000, 64_000_000_000) },
 		copy(4, "Saves", CopyState::Paused(CopyReason::Connection), 1_200_000, 5_600_000),
 		FileCopy { left_out: 3, ..copy(5, "Mods", CopyState::Done, 2_300_000_000, 2_300_000_000) },
-		FileCopy { outgoing: true, ..copy(6, "Videos", CopyState::Failed(CopyReason::Gone), 0, 1) },
+		FileCopy { outgoing: true, folder: String::new(), ..copy(6, "Videos", CopyState::Failed(CopyReason::Gone), 0, 1) },
 		copy(7, "Notes.txt", CopyState::Done, 4_000, 4_000),
 	])
 }
