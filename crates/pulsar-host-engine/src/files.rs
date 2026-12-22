@@ -146,6 +146,8 @@ pub struct Copies {
 	pub state_dir: PathBuf,
 	/// Where the clients' files and folders are saved. Never over something that is there: they get another name.
 	pub received: PathBuf,
+	/// The permissions they get (`None`: the system's default).
+	pub file_mode: Option<u32>,
 	/// A session (its id) with this device (its key, hex) has its transfers from now on, until
 	/// [`crate::HostEvent::SessionEnded`]: drop them then.
 	pub on_start: Arc<dyn Fn(u64, String, Transfers) + Send + Sync>,
@@ -165,6 +167,7 @@ impl Copies {
 		let roots = Arc::new(roots.unwrap_or_default());
 		let mut config = Config::new(&self.state_dir);
 		config.allowed = Arc::new(allowed);
+		config.file_mode = self.file_mode;
 		config.accept = {
 			let (roots, received) = (roots.clone(), self.received.clone());
 			Arc::new(move |offer| Ok(roots.target(&received, &offer.dest)))

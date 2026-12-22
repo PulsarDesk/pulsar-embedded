@@ -97,6 +97,7 @@ impl HostCopies {
 		pulsar_host_engine::Copies {
 			state_dir: dir.join("host-transfers"),
 			received: dir.join("received"),
+			file_mode: Some(0o755),
 			on_start: Arc::new(move |s, _, t| drop(transfers.lock().unwrap().insert(s, t))),
 			on_status: Arc::new(move |_, s| status.lock().unwrap().push(s)),
 		}
@@ -1180,14 +1181,14 @@ async fn copies_keep_to_the_shared_folders() {
 	let t = copies.get();
 	let over = |id: &str| copies.status.lock().unwrap().iter().rev().find(|s| s.id == id && matches!(s.state, State::Done | State::Failed(_))).cloned();
 
-	let id = t.fetch("d/Game", &into);
+	let id = t.fetch("d/Game", true, &into);
 	until("the folder", Duration::from_secs(60), || over(&id).is_some()).await;
 	assert_eq!(over(&id).unwrap().state, State::Done);
 	let mut want = tree(&shared.join("Game"));
 	want.retain(|p, _| !p.starts_with("secret"));
 	assert!(tree(&into.join("Game")) == want, "all but what is hidden");
 	for path in ["d/Game/secret", "d/Game/secret/key", "d/../Game", "/etc/passwd", "x/Game", ""] {
-		let id = t.fetch(path, &into);
+		let id = t.fetch(path, false, &into);
 		until(path, Duration::from_secs(20), || over(&id).is_some()).await;
 		assert_eq!(over(&id).unwrap().state, State::Failed(Reason::NotFound), "{path}");
 	}

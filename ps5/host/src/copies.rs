@@ -23,6 +23,10 @@ const TELL_EVERY: Duration = Duration::from_secs(10);
 /// What nobody went on with for this long is dropped, its half files too.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 3600);
 
+/// Every received file may be started, as installers on the console expect: Windows has no such bit to send along, and
+/// the console starts nothing without it.
+pub const FILE_MODE: u32 = 0o755;
+
 /// Whom a copy is with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
@@ -104,7 +108,7 @@ impl Copies {
 			let state = copies.state_dir(side);
 			transfer::sweep(&state, KEPT);
 			for s in transfer::stored(&state) {
-				let why = if s.paused { CopyReason::User } else { CopyReason::Connection };
+				let why = s.reason.map(reason).unwrap_or(if s.paused { CopyReason::User } else { CopyReason::Connection });
 				let peer = all.names.get(&s.peer).cloned().unwrap_or_default();
 				let copy = FileCopy { name: s.name, peer, outgoing: s.outgoing, state: CopyState::Paused(why), ..FileCopy::default() };
 				all.add(side, &s.peer, &s.id, copy);
@@ -250,10 +254,6 @@ impl Copies {
 				}
 				return news;
 			}
-			if let Some(path) = s.saved_as {
-				// Windows has no such bit to send along, and the console starts nothing without it.
-				std::thread::spawn(move || executable(&path));
-			}
 		}
 		if single {
 			if let (CopyState::Failed(why), Some(l)) = (now, all.sessions.get_mut(&(side, session))) {
@@ -358,6 +358,7 @@ impl Copies {
 		let mut config = Config::new(self.state_dir(Side::Client));
 		let received = self.received_dir();
 		config.accept = Arc::new(move |_| Ok(received.clone()));
+		config.file_mode = Some(FILE_MODE);
 		let copies = self.clone();
 		config.on_status = Arc::new(move |s| copies.status(Side::Client, session, s).into_iter().for_each(&news));
 		let copies = self.clone();
@@ -424,11 +425,11 @@ fn reason(r: Reason) -> CopyReason {
 		Reason::Refused => CopyReason::Refused,
 		Reason::Busy => CopyReason::Busy,
 		Reason::DiskError => CopyReason::Disk,
-		Reason::NotFound => CopyReason::Gone,
+		Reason::NotFound | Reason::Unreadable => CopyReason::Gone,
 		Reason::Corrupt => CopyReason::Damaged,
 		Reason::Incomplete => CopyReason::Lost,
 		Reason::PeerTooOld => CopyReason::PeerTooOld,
-		Reason::Protocol | Reason::Unreadable | Reason::Changed | Reason::BadName | Reason::Other => CopyReason::Other,
+		Reason::Protocol | Reason::Changed | Reason::BadName | Reason::Other => CopyReason::Other,
 	}
 }
 
@@ -443,24 +444,6 @@ fn not_received(why: CopyReason) -> &'static str {
 		_ => "File not received: this PS5 could not save it.",
 	}
 }
-
-/// Every file of a received copy may be started, as installers on the console expect. (Links are left alone.)
-#[cfg(unix)]
-fn executable(path: &Path) {
-	use std::os::unix::fs::PermissionsExt;
-	let mut left = vec![path.to_path_buf()];
-	while let Some(path) = left.pop() {
-		let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
-		if m.is_dir() {
-			left.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()));
-		} else if m.is_file() && m.permissions().mode() & 0o111 != 0o111 {
-			let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
-		}
-	}
-}
-
-#[cfg(not(unix))]
-fn executable(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -538,25 +521,6 @@ mod tests {
 		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..status("a", State::Running) });
 		assert_eq!(copies.list().len(), 3);
 		assert_ne!(copies.state_dir(Side::Host), copies.state_dir(Side::Client));
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[cfg(unix)]
-	#[test]
-	fn a_received_game_can_be_started_and_links_are_left_alone() {
-		use std::os::unix::fs::{symlink, PermissionsExt};
-		let dir = dir("mode");
-		let game = dir.join("game/sub");
-		std::fs::create_dir_all(&game).unwrap();
-		let outside = dir.join("outside");
-		for f in [&outside, &game.join("eboot.bin")] {
-			std::fs::write(f, b"x").unwrap();
-			std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o644)).unwrap();
-		}
-		symlink(&outside, game.join("link")).unwrap();
-		executable(&dir.join("game"));
-		let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-		assert_eq!((mode(&game.join("eboot.bin")), mode(&outside)), (0o755, 0o644));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

@@ -38,14 +38,13 @@ folder keeps its structure, and a copy goes on after a dropped connection, rest 
 - **The app** (`ps5/host/src/copies.rs`): one list for both sides, on the screens and as notifications. The state is in
   `/data/pulsar-ps5/transfers/{host,client}`, received files in `/data/pulsar-ps5/received`. Something there with the
   same name stays: the new one gets a number. Copies nobody went on with for 14 days are dropped at the start.
-- Received files get mode 0755 when their copy is done: Windows sends no such bit, and the console starts nothing
-  without it. Only below the first item of a copy (`Status::saved_as`).
+- Received files get mode 0755 (`FILE_MODE`, by the core's `Config::file_mode`): Windows sends no such bit, and the
+  console starts nothing without it.
 - **Screens** (`crates/pulsar-console-ui/src/copies.rs`): the stream menu's Files row and the Files row in the hosting
   card's Options open the list, with Pause, Continue, Cancel and Remove. Progress comes four times a second and draws
   nothing over a bare stream; a copy that ended or stopped shows a note there.
 - **Older Pulsar on the other side**: single files as before, both ways, and its user reads in the chat why one did not
-  arrive. They cannot go on or be paused, and folders do not go to it. While it has no control its files are dropped
-  without that chat line (the core says nothing about them).
+  arrive. They cannot go on or be paused, and folders do not go to it.
 - **PS5 calls**: `ps5_shims.c` replaces `futimens` and `fdatasync` (newest FreeBSD 11 calls) by `futimes` and `fsync`.
 
 ## 2026-12-22: host access limits (untested on the console)

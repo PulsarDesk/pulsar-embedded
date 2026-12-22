@@ -299,6 +299,7 @@ fn host_copies(
 	pulsar_host_engine::Copies {
 		state_dir: copies.state_dir(Side::Host),
 		received: copies.received_dir(),
+		file_mode: Some(crate::copies::FILE_MODE),
 		on_start: Arc::new(move |session, peer, transfers| started.started(Side::Host, session, peer, name(session), transfers)),
 		on_status: Arc::new(move |session, s| status.status(Side::Host, session, s).into_iter().for_each(|n| news(session, n))),
 	}
