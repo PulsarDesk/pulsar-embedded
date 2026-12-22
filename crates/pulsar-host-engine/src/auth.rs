@@ -171,12 +171,24 @@ impl Gate {
 		Check::Wrong
 	}
 
+	/// The client's opening access request. A client has finished the post-quantum upgrade before it sends this, so
+	/// only from here on `Session::peer_pq_key` says who it is.
+	pub(crate) async fn first_message(session: &mut Session) -> Result<AuthAttempt, Refusal> {
+		match tokio::time::timeout(FIRST_MESSAGE, service::recv_auth(session)).await {
+			Ok(Some(a)) => Ok(a),
+			Ok(None) => Err("no access request"),
+			Err(_) => Err("timed out"),
+		}
+	}
+
 	/// Run the whole gate for one incoming session and put the verdict on the wire. `Ok((via,
 	/// view_only))` = accepted (`Ok` was sent); `Err(why)` = not (`Denied` was sent unless the
-	/// client left). `paired` / `preauthorized`: the client's key is trusted / was let in moments
+	/// client left). `first`: its first message, always read, whatever the mode (it is the client's cue). `paired` / `preauthorized`: the client's key is trusted / was let in moments
 	/// ago (see `pairing`, `HostShared::judge`). `src`: whom its wrong guesses count against.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn admit(
 		&self,
+		first: AuthAttempt,
 		session: &mut Session,
 		peer: &str,
 		src: &Source,
@@ -184,12 +196,6 @@ impl Gate {
 		paired: bool,
 		preauthorized: bool,
 	) -> Result<(AuthVia, bool), Refusal> {
-		// The first message is always read, whatever the mode (it is the client's cue).
-		let first = match tokio::time::timeout(FIRST_MESSAGE, service::recv_auth(session)).await {
-			Ok(Some(a)) => a,
-			Ok(None) => return Err("no access request"),
-			Err(_) => return Err("timed out"),
-		};
 		let mut view_only = false;
 		// With unattended access too when a code is asked for: the one the device sent moments ago is used up.
 		let via = if preauthorized && (!policy.unattended || policy.needs_totp(AuthVia::Unattended)) {
@@ -426,7 +432,10 @@ mod tests {
 				}
 			}
 		};
-		let gate = g.admit(&mut h, "peer", src, policy, false, preauthorized);
+		let gate = async {
+			let first = Gate::first_message(&mut h).await?;
+			g.admit(first, &mut h, "peer", src, policy, false, preauthorized).await
+		};
 		tokio::pin!(gate);
 		let verdict = tokio::select! {
 			v = &mut gate => v,

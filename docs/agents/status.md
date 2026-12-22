@@ -42,6 +42,10 @@ See the README's "Known limitations".
   `config_path` is `None`). Removals, blocks and settings are saved on a full disk too (`store.rs`).
 - A changed password, one-time password, unattended or 2FA setting ends every 90 s reconnect grace, and one that a live
   session would leave. Paired devices are not affected; sessions go on.
+- A pairing is bound to the client's post-quantum identity (`pq` in `paired_devices.json`) at the first connection the
+  pairing lets in; older files load and need no new prompt. The host reads it after the client's first message:
+  before that the upgrade is not finished and `Session::peer_pq_key` is `None`. A client that lost that identity needs
+  the password again and pairs anew. Graces are per static key and post-quantum identity too.
 - "Disconnect" on the hosting card ends that device's reconnect grace too (`Host::kick`), also when another session of
   it stays open. A paired device still comes back without a password. Removing one pairing leaves the graces of the
   other devices; "Forget all" ends those of every device that is not connected.

@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 use crate::auth::{Gate, Policy};
 use crate::backend::{AudioSource, Backends, InputSink, VideoSource};
 use crate::config::{Approver, AuthVia, EventSink, HostConfig, HostEvent, HostOptions};
+use crate::pairing::DeviceKey;
 use crate::stream::{DropFilter, StreamCounters};
 
 /// Why the host could not start.
@@ -175,7 +176,7 @@ const PREAUTH_RECENT: std::time::Duration = std::time::Duration::from_secs(90);
 struct Access {
 	policy: Policy,
 	/// Devices let in. See [`Access::judge`].
-	graces: HashMap<[u8; 32], Grace>,
+	graces: HashMap<DeviceKey, Grace>,
 	/// Counts the changes of `policy`.
 	changes: u64,
 }
@@ -194,9 +195,10 @@ impl Grace {
 }
 
 impl Access {
-	/// The settings a session of the device `key` is judged by. It is preauthorized with a live session here, or when
+	/// The settings a session of the device `key` is judged by (with its post-quantum identity: the static key alone
+	/// does not ride on what another client was let in for). It is preauthorized with a live session here, or when
 	/// it was let in within [`PREAUTH_RECENT`]. A view-only session never counts (it proved nothing).
-	fn judge(&self, key: Option<&[u8; 32]>) -> Judged {
+	fn judge(&self, key: Option<&DeviceKey>) -> Judged {
 		Judged {
 			policy: self.policy.clone(),
 			preauthorized: key.and_then(|k| self.graces.get(k)).is_some_and(Grace::holds),
@@ -206,7 +208,7 @@ impl Access {
 
 	/// Session `sid` was let in by `via`: from now on it gives its device `key` a grace. False when the settings
 	/// changed while it was being let in and what let it in no longer counts, or its grace ended meanwhile.
-	fn enter(&mut self, sid: u64, key: Option<[u8; 32]>, via: AuthVia, judged: &Judged) -> bool {
+	fn enter(&mut self, sid: u64, key: Option<DeviceKey>, via: AuthVia, judged: &Judged) -> bool {
 		if via == AuthVia::PreAuth && !key.is_some_and(|k| self.graces.contains_key(&k)) {
 			return false;
 		}
@@ -232,7 +234,7 @@ impl Access {
 	}
 
 	/// Session `sid` ends. The device may come back within [`PREAUTH_RECENT`], unless its grace was dropped.
-	fn leave(&mut self, sid: u64, key: &[u8; 32]) {
+	fn leave(&mut self, sid: u64, key: &DeviceKey) {
 		if let Some(g) = self.graces.get_mut(key) {
 			if g.live.remove(&sid) {
 				g.at = std::time::Instant::now();
@@ -243,7 +245,7 @@ impl Access {
 	/// The host's user disconnected this device or removed its pairing: it has to prove itself for its next session.
 	/// The whole entry goes, also with another session of it still open: the end of that one starts no new grace.
 	fn forget(&mut self, key: &[u8; 32]) {
-		self.graces.remove(key);
+		self.graces.retain(|(k, _), _| k != key);
 	}
 
 	/// New access settings. Nobody rides on having been let in under the old ones: every grace ends, also the one a
@@ -270,17 +272,17 @@ const REVOKED_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl HostShared {
 	/// See [`Access::judge`].
-	pub(crate) fn judge(&self, key: Option<&[u8; 32]>) -> Judged {
+	pub(crate) fn judge(&self, key: Option<&DeviceKey>) -> Judged {
 		self.access.lock().unwrap().judge(key)
 	}
 
 	/// See [`Access::enter`].
-	pub(crate) fn enter(&self, sid: u64, key: Option<[u8; 32]>, via: AuthVia, judged: &Judged) -> bool {
+	pub(crate) fn enter(&self, sid: u64, key: Option<DeviceKey>, via: AuthVia, judged: &Judged) -> bool {
 		self.access.lock().unwrap().enter(sid, key, via, judged)
 	}
 
 	/// See [`Access::leave`].
-	pub(crate) fn leave(&self, sid: u64, key: &[u8; 32]) {
+	pub(crate) fn leave(&self, sid: u64, key: &DeviceKey) {
 		self.access.lock().unwrap().leave(sid, key);
 	}
 
@@ -796,7 +798,7 @@ mod tests {
 		Policy { unattended, connect_password: password.into(), totp_secret: totp.into() }
 	}
 
-	const A: [u8; 32] = [1; 32];
+	const A: DeviceKey = ([1; 32], Some([9; 32]));
 
 	#[test]
 	fn a_device_let_in_has_a_grace_until_the_settings_change() {
@@ -829,7 +831,7 @@ mod tests {
 
 	#[test]
 	fn a_disconnected_device_has_no_grace_and_the_others_keep_theirs() {
-		const B: [u8; 32] = [2; 32];
+		const B: DeviceKey = ([2; 32], None);
 		let mut a = with("p", "");
 		let j = a.judge(None);
 		assert!(a.enter(1, Some(A), AuthVia::Password, &j) && a.enter(2, Some(A), AuthVia::PreAuth, &j));
@@ -838,7 +840,7 @@ mod tests {
 		// Being let in on the grace at that moment.
 		let riding = a.judge(Some(&A));
 		assert!(riding.preauthorized);
-		a.forget(&A);
+		a.forget(&A.0);
 		assert!(!a.enter(4, Some(A), AuthVia::PreAuth, &riding));
 		// Its other session goes on, but neither that nor its end lets the device in.
 		assert!(!a.judge(Some(&A)).preauthorized);
@@ -848,6 +850,19 @@ mod tests {
 		// Proved anew: a grace again.
 		let j = a.judge(Some(&A));
 		assert!(a.enter(5, Some(A), AuthVia::Password, &j) && a.judge(Some(&A)).preauthorized);
+	}
+
+	#[test]
+	fn a_grace_is_for_one_identity() {
+		let mut a = with("p", "");
+		let j = a.judge(None);
+		assert!(a.enter(1, Some(A), AuthVia::Password, &j));
+		// The same static key without that post-quantum identity, or with another one.
+		for other in [(A.0, None), (A.0, Some([8; 32]))] {
+			assert!(!a.judge(Some(&other)).preauthorized);
+			assert!(!a.enter(2, Some(other), AuthVia::PreAuth, &j));
+		}
+		assert!(a.judge(Some(&A)).preauthorized);
 	}
 
 	#[test]

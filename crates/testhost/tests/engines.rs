@@ -1237,6 +1237,64 @@ async fn a_two_factor_code_lets_one_session_in() {
 	rig.host.stop().await;
 }
 
+/// A pairing is bound to the client's post-quantum identity at its first connection; one of before goes on working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_is_bound_to_the_post_quantum_identity() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	use pulsar_host_engine::{pairing, AuthVia};
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.password = "secret";
+	let Some(rig) = rig(o).await else { return };
+	let connect = |password: &str| {
+		let mut p = rig.params();
+		p.password = password.into();
+		let config = rig.client_config("a.key");
+		async move { Client::connect(&config, p, Box::new(Rec::default())).await }
+	};
+	let leave = |client: Client| async {
+		client.disconnect().await;
+		until("the session ends", Duration::from_secs(5), || rig.host.sessions() == 0).await;
+		rig.host.forget_grace();
+	};
+	let bound = || pairing::paired_devices(&rig.dir).first().map(|d| d.pq.clone()).unwrap_or_default();
+	let last_via = || rig.host_events().iter().rev().find_map(|e| if let HostEvent::SessionStarted { via, .. } = e { Some(*via) } else { None });
+
+	let client = connect("secret").await.unwrap();
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("the pairing", Duration::from_secs(5), || !pairing::paired_devices(&rig.dir).is_empty()).await;
+	let first = bound();
+	assert_eq!(first.len(), 64);
+	leave(client).await;
+
+	// As an older version wrote it: no prompt, and it is bound now.
+	let file = rig.dir.join(pairing::FILE);
+	let mut list: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+	list["devices"][0].as_object_mut().unwrap().remove("pq").expect("bound");
+	std::fs::write(&file, list.to_string()).unwrap();
+	let client = connect("").await.expect("paired before");
+	until("it is bound", Duration::from_secs(5), || bound() == first).await;
+	assert_eq!(last_via(), Some(AuthVia::Paired));
+	leave(client).await;
+	let client = connect("").await.expect("the same device");
+	leave(client).await;
+
+	// The static key with another post-quantum identity is not that device.
+	std::fs::remove_file(rig.dir.join("a.key.mldsa")).unwrap();
+	let err = connect("").await.err().expect("refused");
+	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+	// With the password it is in, and pairs as it is now.
+	let client = connect("secret").await.unwrap();
+	assert_eq!(bound(), first);
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("the new identity", Duration::from_secs(5), || bound() != first).await;
+	leave(client).await;
+	let client = connect("").await.expect("paired again");
+	leave(client).await;
+	assert_eq!(pairing::paired_devices(&rig.dir).len(), 1);
+	rig.host.stop().await;
+}
+
 /// Not paired: a block lasts until the device proves a password (or the host stops). "Start new connections
 /// without control" is not such a block and is never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

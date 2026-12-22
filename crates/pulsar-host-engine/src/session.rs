@@ -820,16 +820,27 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let began = Instant::now();
 	let (peer, peer_ip) = peer_label(&session).await;
 	let pubkey = session.peer_pubkey().await;
-	let paired = match (&host.pairing, &pubkey) {
-		(Some(path), Some(key)) => crate::pairing::is_paired(path, key),
+	let first = match crate::auth::Gate::first_message(&mut session).await {
+		Ok(first) => first,
+		Err(reason) => {
+			tracing::info!(%peer, reason, "client not let in");
+			(host.events)(HostEvent::SessionRejected { peer, reason });
+			return;
+		}
+	};
+	// Known from the first message on, not before.
+	let peer_pq = session.peer_pq_key().await;
+	let device = pubkey.map(|k| (k, peer_pq));
+	let paired = match (&host.pairing, &device) {
+		(Some(path), Some(d)) => crate::pairing::is_paired(path, d),
 		_ => false,
 	};
 	// Whom its wrong guesses count against: a device this host knows by its key, else its ID or address.
-	let known = pubkey.filter(|k| host.pairing.as_ref().is_some_and(|path| crate::pairing::is_known(path, k)));
-	let src = Source::new(known, session.peer().0, peer_ip);
-	let judged = host.judge(pubkey.as_ref());
+	let known = device.filter(|d| host.pairing.as_ref().is_some_and(|path| crate::pairing::is_known(path, d)));
+	let src = Source::new(known.map(|(k, _)| k), session.peer().0, peer_ip);
+	let judged = host.judge(device.as_ref());
 	let policy = &judged.policy;
-	let (via, view_only) = match host.gate.admit(&mut session, &peer, &src, policy, paired, judged.preauthorized).await {
+	let (via, view_only) = match host.gate.admit(first, &mut session, &peer, &src, policy, paired, judged.preauthorized).await {
 		Ok(v) => v,
 		Err(reason) => {
 			tracing::info!(%peer, reason, "client not let in");
@@ -857,7 +868,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let (out_tx, out_rx) = mpsc::channel::<DataMsg>(256);
 	let kick = Arc::new(Notify::new());
 	// A watcher proved nothing: it gives no grace to the next connect.
-	let graced = pubkey.filter(|_| !view_only);
+	let graced = device.filter(|_| !view_only);
 	let listed = crate::pairing::list_session(host.pairing.as_deref(), pubkey.as_ref(), |by_user| {
 		// Taken off the paired list while it was being let in.
 		if pubkey.is_some_and(|k| host.revoked_since(&k, began)) {
@@ -894,8 +905,8 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	};
 	tracing::info!(%peer, ?via, view_only, transport = info.transport, "client connected");
 	if via == crate::config::AuthVia::Paired {
-		if let (Some(path), Some(key)) = (&host.pairing, &pubkey) {
-			crate::pairing::touch(path, key);
+		if let (Some(path), Some(d)) = (&host.pairing, &device) {
+			crate::pairing::touch(path, d);
 		}
 	}
 	(host.events)(HostEvent::SessionStarted { peer: info, via });
@@ -968,7 +979,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			on_pair: crate::pairing::on_pair(
 				host.pairing.clone(),
 				peer.clone(),
-				pubkey,
+				device,
 				if view_only { None } else { Some(via) },
 				allowed.clone(),
 				{
@@ -1085,8 +1096,8 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	};
 	host.sessions.lock().unwrap().remove(&sid);
 	host.links.lock().unwrap().remove(&sid);
-	if let Some(k) = graced {
-		host.leave(sid, &k);
+	if let Some(d) = graced {
+		host.leave(sid, &d);
 	}
 	// The manager sees its channel close, closes the capture and releases the input.
 	if tokio::time::timeout(Duration::from_secs(10), manager).await.is_err() {

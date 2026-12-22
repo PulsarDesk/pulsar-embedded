@@ -111,7 +111,7 @@ waits 60 s for it, then drops the session silently (desk/host.rs:942-950). Then,
 | --- | --- | --- |
 | Open | `Config::unattended_access` | accept; the attempt's content is ignored. **No password and no approval** (desk/pairing.rs:161-162; mobile: mob/host.rs:627-638, 703-709) |
 | PreAuth | a live session from the same static key, or one authenticated within 90 s (ends when the access settings change or the host's user disconnects the device); or an expected reverse connect | accept (desk/auth.rs:246-265, 291-305) |
-| Paired | the peer's static key is in the paired-devices list | accept (desk/pairing.rs:229-244) |
+| Paired | the peer's static key is in the paired-devices list, and its post-quantum identity is the one bound there (none yet: bound now) | accept (desk/pairing.rs:229-244) |
 | Locked | 5 wrong attempts from this peer within 600 s → locked for 300 s | `Denied` (desk/auth.rs:45-49, 127-148) |
 | Challenge | otherwise | below |
 
