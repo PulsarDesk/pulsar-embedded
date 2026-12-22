@@ -295,7 +295,7 @@ impl Dialog {
 		Dialog::new(
 			DialogKind::ForgetPaired { key: Some(key.to_string()) },
 			&trf(l, "Forget {}?", &[name]),
-			tr(l, "It needs the password again the next time it connects to this PS5."),
+			tr(l, "If it is connected now, its session ends. It needs the password again the next time it connects to this PS5."),
 			&[(tr(l, "Keep"), Btn::Neutral), (tr(l, "Forget"), Btn::Danger)],
 		)
 	}
@@ -312,9 +312,9 @@ impl Dialog {
 			tr(
 				l,
 				if n == 1 {
-					"It needs the password again the next time it connects to this PS5."
+					"If it is connected now, its session ends. It needs the password again the next time it connects to this PS5."
 				} else {
-					"They need the password again the next time they connect to this PS5."
+					"The sessions of those connected now end. They need the password again the next time they connect to this PS5."
 				},
 			),
 			&[(tr(l, "Keep"), Btn::Neutral), (tr(l, "Forget"), Btn::Danger)],

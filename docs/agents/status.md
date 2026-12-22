@@ -34,6 +34,8 @@ See the README's "Known limitations".
   are given back (hosting card, or Settings › Hosting › Paired devices) or the pairing is removed. One that unpairs
   itself goes to `left_blocked`, not trusted, so it cannot shed the block. "Start new connections without control"
   stores nothing.
+- Forgetting a paired device on the console ends its live sessions and its reconnect grace (`Host::forget_paired`); one
+  still being let in is refused. A client that unpairs itself keeps its session.
 - Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
   request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
   first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.

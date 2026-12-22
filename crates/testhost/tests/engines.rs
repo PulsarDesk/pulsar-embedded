@@ -1032,6 +1032,74 @@ async fn a_paired_device_stays_blocked_until_the_controls_are_given_back() {
 	rig.host.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_pairing_ends_its_sessions_and_its_grace() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	use pulsar_host_engine::pairing;
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.password = "secret";
+	o.busy = BusyPolicy::Share;
+	let Some(rig) = rig(o).await else { return };
+	let ended = |rig: &Rig| -> Vec<u64> {
+		rig.host_events().iter().filter_map(|e| match e {
+			HostEvent::SessionEnded { session, .. } => Some(*session),
+			_ => None,
+		}).collect()
+	};
+	let mut clients = Vec::new();
+	for (i, (key, password)) in [("a.key", true), ("a.key", false), ("b.key", true), ("c.key", true)].into_iter().enumerate() {
+		let mut p = rig.params();
+		if password {
+			p.password = String::from("secret");
+		}
+		let client = Client::connect(&rig.client_config(key), p, Box::new(Rec::default())).await.unwrap();
+		until("the session", Duration::from_secs(5), || started(&rig).len() == i + 1).await;
+		if password && key != "c.key" {
+			let n = pairing::paired_devices(&rig.dir).len();
+			client.send_data(DataMsg::PairRequest { name: key.into() });
+			until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == n + 1).await;
+		}
+		clients.push(client);
+	}
+	let sids: Vec<u64> = started(&rig).iter().map(|p| p.session).collect();
+
+	// Unpairing itself ends nothing.
+	clients[2].send_data(DataMsg::Unpair);
+	until("B is off the list", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 1).await;
+
+	// Both sessions of A end; B and C stay.
+	let key = pairing::paired_devices(&rig.dir)[0].key.clone();
+	assert_eq!(rig.host.forget_paired(Some(&key)), 1);
+	assert_eq!(rig.host.forget_paired(Some(&key)), 0);
+	until("A's sessions end", Duration::from_secs(5), || ended(&rig).len() >= 2).await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let mut gone = ended(&rig);
+	gone.sort_unstable();
+	let mut expected = sids[..2].to_vec();
+	expected.sort_unstable();
+	assert_eq!(gone, expected);
+	assert_eq!(rig.host.sessions(), 2);
+
+	// No grace: the password is asked again. With it the device is in, with control.
+	let err = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.err().expect("refused");
+	assert!(matches!(err, ClientError::PasswordRequired), "{err:?}");
+	let mut p = rig.params();
+	p.password = String::from("secret");
+	let again = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	until("A again", Duration::from_secs(5), || started(&rig).len() == 5).await;
+	assert!(!started(&rig)[4].blocked);
+
+	// All at once: A pairs again and is removed with "Forget all"; C was never paired and stays.
+	again.send_data(DataMsg::PairRequest { name: "A".into() });
+	until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 1).await;
+	assert_eq!(rig.host.forget_paired(None), 1);
+	until("A's session ends", Duration::from_secs(5), || ended(&rig).len() == 3).await;
+	assert_eq!(rig.host.sessions(), 2);
+	drop(clients);
+	rig.host.stop().await;
+}
+
 /// Not paired: a block lasts until the device proves a password (or the host stops). "Start new connections
 /// without control" is not such a block and is never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

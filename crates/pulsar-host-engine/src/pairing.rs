@@ -197,35 +197,49 @@ pub fn left_blocked(dir: impl AsRef<Path>) -> Vec<PairedDevice> {
 /// Forget every paired device, and the blocks with them; returns how many there were. Their next connect needs a password
 /// (or the approver) again.
 pub fn forget_all(dir: impl AsRef<Path>) -> usize {
-	let path = path_in(dir);
-	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-	let mut s = TrustStore::load(&path);
-	let n = s.devices.len() + s.left_blocked.len();
-	if n > 0 {
-		s = TrustStore::default();
-		s.save(&path);
-		let _ = std::fs::remove_file(path.with_file_name(KNOWN_FILE));
-		tracing::info!(n, "pairing: every paired device forgotten");
-	}
-	n
+	forget_with(&path_in(dir), None, |_| {})
 }
 
 /// Forget one paired device by its key (hex, as [`PairedDevice::key`]), its block too; false when it
-/// was not listed.
+/// was not listed. While a host runs, use [`crate::Host::forget_paired`]: it also ends the device's sessions.
 pub fn forget(dir: impl AsRef<Path>, key_hex: &str) -> bool {
-	let path = path_in(dir);
+	forget_with(&path_in(dir), Some(key_hex), |_| {}) > 0
+}
+
+/// The host's user removes one device (its key) or all (`None`); returns how many were listed. `live` gets their
+/// keys and ends their sessions, under the store's lock: a session being let in is refused by [`list_session`]'s
+/// caller, and one that asks to pair finds itself without control.
+pub(crate) fn forget_with(path: &Path, key_hex: Option<&str>, live: impl FnOnce(&[[u8; 32]])) -> usize {
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-	let mut s = TrustStore::load(&path);
-	let removed = s.remove_hex(key_hex);
-	if removed {
-		s.save(&path);
-		let known = path.with_file_name(KNOWN_FILE);
-		let mut s = TrustStore::load(&known);
-		s.remove_hex(key_hex);
-		s.save(&known);
-		tracing::info!("pairing: one paired device forgotten");
+	let mut s = TrustStore::load(path);
+	let wanted = key_hex.map(|k| k.trim().to_ascii_lowercase());
+	let gone: Vec<String> = s
+		.devices
+		.iter()
+		.chain(&s.left_blocked)
+		.map(|d| d.key.clone())
+		.filter(|k| wanted.as_ref().is_none_or(|w| w == k))
+		.collect();
+	if gone.is_empty() {
+		return 0;
 	}
-	removed
+	for k in &gone {
+		s.remove_hex(k);
+	}
+	s.save(path);
+	let known = path.with_file_name(KNOWN_FILE);
+	if wanted.is_none() {
+		let _ = std::fs::remove_file(known);
+	} else {
+		let mut s = TrustStore::load(&known);
+		for k in &gone {
+			s.remove_hex(k);
+		}
+		s.save(&known);
+	}
+	live(&gone.iter().filter_map(|k| parse_key(k)).collect::<Vec<_>>());
+	tracing::info!(n = gone.len(), "pairing: paired devices forgotten");
+	gone.len()
 }
 
 /// Give a blocked device its control back while no host runs (else [`crate::Host::give_back`]).
@@ -323,6 +337,31 @@ fn add(path: &Path, key: &[u8; 32], name: &str, id: &str, blocked: impl FnOnce()
 	tracing::info!(%id, %name, "pairing: client key trusted");
 }
 
+/// Trust `key` when its session may pair without asking, or refresh it when it is on the list. Decided and stored
+/// under one lock, so a removal happens before it (and is seen) or after it (and takes the key off again).
+fn add_unasked(
+	path: &Path,
+	key: &[u8; 32],
+	name: &str,
+	id: &str,
+	via: AuthVia,
+	control: impl Fn() -> bool,
+	blocked: impl FnOnce() -> bool,
+) -> bool {
+	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(path);
+	if !may_pair(via, control()) && !s.is_trusted(key) {
+		return false;
+	}
+	s.add(key, name, id, now_ms());
+	if blocked() {
+		s.set_blocked(key, true);
+	}
+	s.save(path);
+	tracing::info!(%id, %name, "pairing: client key trusted");
+	true
+}
+
 /// The device's own wish (`Unpair`): it must not lift a block (`TrustStore::leave`).
 fn leave(path: &Path, key: &[u8; 32]) {
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,8 +437,7 @@ pub(crate) fn on_pair(
 				};
 				// A key that is paired already only refreshes its name (it may have come in by the reconnect
 				// grace, which by itself would ask the person at the host).
-				if may_pair(via, control()) || is_paired(path, &key) {
-					add(path, &key, &name, &peer, &blocked);
+				if add_unasked(path, &key, &name, &peer, via, &control, &blocked) {
 					*st = State::Done(true, "");
 					reply(true, "");
 					return;
@@ -557,6 +595,25 @@ mod tests {
 		let s: TrustStore = serde_json::from_str(&old).unwrap();
 		assert!(s.is_trusted(&a) && !s.is_blocked(&a) && s.left_blocked.is_empty());
 		assert_eq!(serde_json::to_string(&s).unwrap(), old);
+	}
+
+	#[test]
+	fn a_removed_device_does_not_pair_itself_again() {
+		let d = dir("removed");
+		let p = path_in(&d);
+		let (a, b) = ([1u8; 32], [2u8; 32]);
+		add(&p, &a, "Laptop", "x");
+		add(&p, &b, "Tablet", "x");
+		let mut told = Vec::new();
+		assert_eq!(forget_with(&p, Some(&key_hex(&a)), |k| told = k.to_vec()), 1);
+		assert_eq!(told, [a]);
+		// Its session lost control with the removal: asking to pair again is up to the person at the host.
+		for via in [AuthVia::Paired, AuthVia::PreAuth, AuthVia::Password, AuthVia::OneTime] {
+			assert!(!add_unasked(&p, &a, "Laptop", "x", via, || false, || false));
+		}
+		assert!(!is_paired(&p, &a) && is_paired(&p, &b));
+		assert_eq!(forget_with(&p, Some(&key_hex(&a)), |_| panic!("nothing to end")), 0);
+		let _ = std::fs::remove_dir_all(&d);
 	}
 
 	#[test]

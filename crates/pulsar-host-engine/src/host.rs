@@ -158,6 +158,8 @@ pub(crate) struct HostShared {
 	/// Devices whose controls the host's user took and that are not on the paired list (it keeps its own). See
 	/// [`HostShared::keeps_blocked`].
 	blocked_keys: Mutex<std::collections::HashSet<[u8; 32]>>,
+	/// Devices the host's user removed from the paired list, and when. See [`HostShared::revoked_since`].
+	revoked: Mutex<HashMap<[u8; 32], std::time::Instant>>,
 	/// Player numbers in use: the session that has each (see `session::player_for`).
 	pub players: Mutex<[Option<u64>; crate::backend::MAX_PLAYERS]>,
 	/// `Config::start_view_only`: a new session starts with its controls blocked until the host's user gives them
@@ -168,6 +170,9 @@ pub(crate) struct HostShared {
 /// How long a let-in device may connect again without the password (a reconnect after a drop, a
 /// second window): as the desktop host.
 const PREAUTH_RECENT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// How long a removal is remembered for sessions still being let in (an approval or a 2FA code takes a minute or two).
+const REVOKED_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl HostShared {
 	pub(crate) fn policy(&self) -> Policy {
@@ -204,6 +209,36 @@ impl HostShared {
 		} else {
 			g.remove(key);
 		}
+	}
+
+	/// The host's user removed these devices from the paired list: their sessions end, control first (nothing they
+	/// still send counts), and no grace lets them in again. Returns the sessions.
+	fn revoke(&self, keys: &[[u8; 32]]) -> Vec<u64> {
+		let mut ended = Vec::new();
+		for key in keys {
+			let ids = self.switch_control(None, Some(*key), true);
+			for id in &ids {
+				// Gone from here at once, so the next session of the device does not take over their missing control.
+				self.links.lock().unwrap().remove(id);
+				if let Some(k) = self.sessions.lock().unwrap().get(id) {
+					k.notify_one();
+				}
+			}
+			ended.extend(ids);
+			self.note_blocked(key, false);
+			// The whole entry: the end of a session it still counted would start the grace anew.
+			self.preauth.lock().unwrap().remove(key);
+			// Last: a session that begins after this finds neither the grace nor the pairing.
+			let mut g = self.revoked.lock().unwrap();
+			g.retain(|_, at| at.elapsed() < REVOKED_KEPT);
+			g.insert(*key, std::time::Instant::now());
+		}
+		ended
+	}
+
+	/// Was this device removed from the paired list since `began`, when its session started to connect?
+	pub(crate) fn revoked_since(&self, key: &[u8; 32], began: std::time::Instant) -> bool {
+		self.revoked.lock().unwrap().get(key).is_some_and(|at| *at >= began)
 	}
 
 	/// This device was noted as blocked: its pairing keeps that from now on (see [`crate::pairing`]).
@@ -395,6 +430,7 @@ impl Host {
 			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
 			preauth: Mutex::new(HashMap::new()),
 			blocked_keys: Mutex::default(),
+			revoked: Mutex::default(),
 			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),
 			start_view_only: std::sync::atomic::AtomicBool::new(core.start_view_only),
 		});
@@ -567,6 +603,16 @@ impl Host {
 		if let Some(d) = &self.discovery {
 			d.set_paused(unattended);
 		}
+	}
+
+	/// Remove one paired device (its key, hex) or all (`None`). Their live sessions end, and the next connect needs a
+	/// password (or the approver) again. Returns how many devices were listed.
+	pub fn forget_paired(&self, key_hex: Option<&str>) -> usize {
+		let Some(path) = &self.shared.pairing else { return 0 };
+		crate::pairing::forget_with(path, key_hex, |keys| {
+			let ended = self.shared.revoke(keys);
+			tracing::info!(sessions = ended.len(), "pairing removed: ending the device's sessions");
+		})
 	}
 
 	/// Paired devices were forgotten: no reconnect grace either.

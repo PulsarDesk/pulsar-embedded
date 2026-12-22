@@ -862,13 +862,18 @@ impl HostControl for HostManager {
 	}
 
 	fn forget_paired(&self, key: Option<&str>) {
-		match key {
-			Some(k) => log!("paired device forgotten: {}", pulsar_host_engine::pairing::forget(DIR, k)),
-			None => log!("paired devices forgotten: {}", pulsar_host_engine::pairing::forget_all(DIR)),
-		}
-		if let Some(host) = self.host.lock().unwrap().as_ref() {
-			host.forget_grace();
-		}
+		use pulsar_host_engine::pairing;
+		let n = match (self.host.lock().unwrap().as_ref(), key) {
+			// Ends their sessions too.
+			(Some(host), key) => {
+				let n = host.forget_paired(key);
+				host.forget_grace();
+				n
+			}
+			(None, Some(k)) => pairing::forget(DIR, k) as usize,
+			(None, None) => pairing::forget_all(DIR),
+		};
+		log!("paired devices forgotten: {n}");
 	}
 
 	fn set_relay(&self, relay: &str) {

@@ -817,6 +817,7 @@ fn sends_wake_info(via: crate::config::AuthVia, view_only: bool) -> bool {
 /// Serve one incoming session from the gate to its teardown.
 pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let sid = session.id();
+	let began = Instant::now();
 	let (peer, peer_ip) = peer_label(&session).await;
 	let pubkey = session.peer_pubkey().await;
 	let paired = match (&host.pairing, &pubkey) {
@@ -854,15 +855,33 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		port: pulsar_core::wake::PS5_DDP_PORT,
 	});
 	let (out_tx, out_rx) = mpsc::channel::<DataMsg>(256);
-	let blocked = crate::pairing::list_session(host.pairing.as_deref(), pubkey.as_ref(), |by_user| {
+	let kick = Arc::new(Notify::new());
+	// A watcher proved nothing: it gives no grace to the next connect.
+	let graced = pubkey.filter(|_| !view_only);
+	let listed = crate::pairing::list_session(host.pairing.as_deref(), pubkey.as_ref(), |by_user| {
+		// Taken off the paired list while it was being let in.
+		if pubkey.is_some_and(|k| host.revoked_since(&k, began)) {
+			return None;
+		}
 		let inherited = by_user || (unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k)));
 		if let Some(k) = pubkey.filter(|_| !unasked && !view_only) {
 			host.note_blocked(&k, false);
 		}
 		let blocked = Arc::new(AtomicBool::new(!view_only && (host.start_view_only.load(Ordering::SeqCst) || inherited)));
 		host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), key: pubkey, blocked: blocked.clone(), wake: wake_msg });
-		blocked
+		host.sessions.lock().unwrap().insert(sid, kick.clone());
+		if let Some(k) = graced {
+			host.preauth_add(k);
+		}
+		Some(blocked)
 	});
+	let Some(blocked) = listed else {
+		let reason = "its pairing was removed";
+		tracing::info!(%peer, reason, "client not let in");
+		let _ = service::send_bye_via(&session.sender()).await;
+		(host.events)(HostEvent::SessionRejected { peer, reason });
+		return;
+	};
 	let info = PeerInfo {
 		session: sid,
 		peer: peer.clone(),
@@ -872,14 +891,6 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		blocked: blocked.load(Ordering::SeqCst),
 	};
 	tracing::info!(%peer, ?via, view_only, transport = info.transport, "client connected");
-	// A watcher proved nothing: it gives no grace to the next connect.
-	let graced = match pubkey {
-		Some(k) if !view_only => {
-			host.preauth_add(k);
-			Some(k)
-		}
-		_ => None,
-	};
 	if via == crate::config::AuthVia::Paired {
 		if let (Some(path), Some(key)) = (&host.pairing, &pubkey) {
 			crate::pairing::touch(path, key);
@@ -887,8 +898,6 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	}
 	(host.events)(HostEvent::SessionStarted { peer: info, via });
 
-	let kick = Arc::new(Notify::new());
-	host.sessions.lock().unwrap().insert(sid, kick.clone());
 	let ctx = Arc::new(Ctx {
 		sid,
 		wake,

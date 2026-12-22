@@ -63,7 +63,7 @@ pub trait HostControl: Send + Sync + 'static {
 	fn paired_devices(&self) -> Vec<PairedDevice>;
 	/// Give a blocked paired device (its key) its controls back.
 	fn give_back_paired(&self, key: &str);
-	/// Stop trusting one of them (its key), or all (`None`).
+	/// Stop trusting one of them (its key), or all (`None`): their sessions end.
 	fn forget_paired(&self, key: Option<&str>);
 	/// Devices must also send a two-factor code (the host has a secret).
 	fn totp(&self) -> bool;
