@@ -29,7 +29,11 @@ See the README's "Known limitations".
   `docs/spec/session-protocol.md` section 4.2). `known_clients.json` keeps the keys of clients with a budget of
   their own; it grants no access.
 - A client without control gets no files, clipboard or launches, and pairs only when the person at the console says
-  yes. Controls taken from a device stay taken when it connects again unasked, until they are given back.
+  yes. Controls taken from a device stay taken when it connects again unasked, until they are given back. A paired
+  device keeps that in `paired_devices.json` (`blocked`): across restarts and however it comes in, until the controls
+  are given back (hosting card, or Settings › Hosting › Paired devices) or the pairing is removed. One that unpairs
+  itself goes to `left_blocked`, not trusted, so it cannot shed the block. "Start new connections without control"
+  stores nothing.
 - Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
   request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
   first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.

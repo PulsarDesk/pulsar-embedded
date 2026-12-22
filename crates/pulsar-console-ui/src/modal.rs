@@ -92,6 +92,11 @@ pub(crate) enum DialogKind {
 	PairedList {
 		keys: Vec<String>,
 	},
+	/// A paired device whose controls are blocked: keep, give them back, forget.
+	BlockedPaired {
+		key: String,
+		name: String,
+	},
 	ForgetPaired {
 		key: Option<String>,
 	},
@@ -236,11 +241,17 @@ impl Dialog {
 	pub const PAIRED_ROWS: usize = 6;
 
 	pub fn paired_list(l: Language, devices: &[PairedDevice], now: u64) -> Dialog {
-		let shown = &devices[..devices.len().min(Self::PAIRED_ROWS)];
+		// The blocked ones first: this is where their controls are given back.
+		let mut shown: Vec<&PairedDevice> = devices.iter().collect();
+		shown.sort_by_key(|d| !d.blocked);
+		shown.truncate(Self::PAIRED_ROWS);
 		let mut rows: Vec<(String, Btn)> = shown
 			.iter()
 			.map(|d| {
-				let name = if d.name.trim().is_empty() { widgets::group_id(&d.id) } else { d.name.clone() };
+				let name = paired_name(d);
+				if d.blocked {
+					return (format!("{} \u{00b7} {name}", tr(l, "Controls blocked")), Btn::Neutral);
+				}
 				let when = crate::ui::ago(l, now, d.last_seen_unix);
 				let label = if when.is_empty() { name } else { format!("{name} \u{00b7} {when}") };
 				(label, Btn::Neutral)
@@ -248,7 +259,10 @@ impl Dialog {
 			.collect();
 		rows.push((tr(l, "Forget all").to_string(), Btn::Danger));
 		let more = devices.len() - shown.len();
-		let body = if more > 0 {
+		let body = if shown.iter().any(|d| d.blocked) {
+			let text = tr(l, "Cross: forget a device or unblock it.");
+			if more > 0 { format!("{text} (+{more})") } else { text.to_string() }
+		} else if more > 0 {
 			trf(l, "Cross on a device forgets it. {} more are not listed.", &[&more.to_string()])
 		} else {
 			tr(l, "Cross on a device forgets it.").to_string()
@@ -261,6 +275,20 @@ impl Dialog {
 		);
 		d.buttons = rows;
 		d
+	}
+
+	pub fn blocked_paired(l: Language, d: &PairedDevice) -> Dialog {
+		let name = paired_name(d);
+		Dialog::new(
+			DialogKind::BlockedPaired { key: d.key.clone(), name: name.clone() },
+			&name,
+			tr(l, if d.left { "Controls blocked. It removed the pairing itself." } else { "Controls blocked until you give them back." }),
+			&[
+				(tr(l, "Keep"), Btn::Neutral),
+				(tr(l, "Give the controls back"), Btn::Neutral),
+				(tr(l, "Forget"), Btn::Danger),
+			],
+		)
 	}
 
 	pub fn forget_paired_one(l: Language, key: &str, name: &str) -> Dialog {
@@ -299,11 +327,20 @@ impl Dialog {
 			self.kind,
 			DialogKind::HostMenu { .. }
 				| DialogKind::PairedList { .. }
+				| DialogKind::BlockedPaired { .. }
 				| DialogKind::HostIcon { .. }
 				| DialogKind::HostColor { .. }
 				| DialogKind::HostTools { .. }
 
 		)
+	}
+}
+
+fn paired_name(d: &PairedDevice) -> String {
+	if d.name.trim().is_empty() {
+		widgets::group_id(&d.id)
+	} else {
+		d.name.clone()
 	}
 }
 
@@ -551,18 +588,16 @@ impl Ui {
 			(DialogKind::TotpOff, 1) => self.apply_setting(SettingChange::HostTotpOff),
 			(DialogKind::PairedList { keys }, i) => {
 				self.modal = Some(Modal::Dialog(match keys.get(i) {
-					Some(key) => {
-						let name = self
-							.app
-							.paired
-							.iter()
-							.find(|d| &d.key == key)
-							.map(|d| if d.name.trim().is_empty() { widgets::group_id(&d.id) } else { d.name.clone() })
-							.unwrap_or_default();
-						Dialog::forget_paired_one(l, key, &name)
-					}
+					Some(key) => match self.app.paired.iter().find(|d| &d.key == key) {
+						Some(d) if d.blocked => Dialog::blocked_paired(l, d),
+						d => Dialog::forget_paired_one(l, key, &d.map(paired_name).unwrap_or_default()),
+					},
 					None => Dialog::forget_paired(l, self.app.paired.len()),
 				}));
+			}
+			(DialogKind::BlockedPaired { key, .. }, 1) => self.act(Action::GiveBackPaired { key }),
+			(DialogKind::BlockedPaired { key, name }, 2) => {
+				self.modal = Some(Modal::Dialog(Dialog::forget_paired_one(l, &key, &name)))
 			}
 			(DialogKind::HostMenu { id, .. }, 0) => self.connect(&id, true),
 			(DialogKind::HostMenu { id, name }, 1) => {
@@ -946,13 +981,14 @@ fn draw_list(s: &mut Scene, d: &Dialog) -> Option<FocusTarget> {
 		} else {
 			TEXT
 		};
-		s.text(
+		s.text_fit(
 			row.x + 28,
 			base(row.y, row.h, T_BODY),
 			Face::Strong,
 			T_BODY,
 			ink,
 			label,
+			row.w - 56,
 		);
 		if focused {
 			out = Some(FocusTarget {

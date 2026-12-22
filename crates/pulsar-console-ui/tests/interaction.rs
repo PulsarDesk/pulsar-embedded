@@ -634,6 +634,8 @@ fn paired_devices_are_forgotten_from_settings() {
 		name: name.to_string(),
 		id: String::from("214 365 870"),
 		last_seen_unix: NOW_UNIX - 7200,
+		blocked: false,
+		left: false,
 	};
 	rig.set(|s| s.paired = vec![device("aa", "Laptop"), device("bb", "Tablet")]);
 	// The list: Laptop, Tablet, Forget all.
@@ -666,6 +668,40 @@ fn paired_devices_are_forgotten_from_settings() {
 	rig.press(buttons::CROSS);
 	assert_eq!(rig.take(), vec![Action::ForgetPaired { key: None }]);
 	assert_eq!(rig.ui.screen(), Screen::Settings);
+
+	// The Tablet's controls are blocked: it is listed first, with a menu of its own.
+	rig.set(|s| s.paired = vec![device("aa", "Laptop"), PairedDevice { blocked: true, ..device("bb", "Tablet") }]);
+	rig.press(buttons::CROSS);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.ui.screen(), Screen::Dialog);
+	// "Keep" has the focus.
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.ui.screen(), Screen::Settings);
+	assert!(rig.take().is_empty());
+	rig.press(buttons::CROSS);
+	rig.press(buttons::CROSS);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::GiveBackPaired { key: String::from("bb") }]);
+	assert_eq!(rig.ui.screen(), Screen::Settings);
+	// Forgetting it is asked as for any other.
+	rig.press(buttons::CROSS);
+	rig.press(buttons::CROSS);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.ui.screen(), Screen::Dialog);
+	assert!(rig.take().is_empty());
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::ForgetPaired { key: Some(String::from("bb")) }]);
+	// The other device: only forgetting.
+	rig.press(buttons::CROSS);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::CROSS);
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::ForgetPaired { key: Some(String::from("aa")) }]);
 }
 
 #[test]

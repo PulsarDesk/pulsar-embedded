@@ -844,25 +844,37 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	}
 	let relayed = !matches!(session.live_transport().await, Transport::Direct);
 	// "Start new connections without control": its controls start blocked until the host's user gives them
-	// (`Host::set_blocked`). So does a device whose controls are blocked when it connects again unasked.
+	// (`Host::set_blocked`). So does a device whose controls are blocked when it connects again unasked, and a
+	// paired one however it came in.
 	let unasked = matches!(via, crate::config::AuthVia::PreAuth | crate::config::AuthVia::Unattended | crate::config::AuthVia::Paired);
-	let inherited = unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k));
-	let blocked_at_start = !view_only && (host.start_view_only.load(Ordering::SeqCst) || inherited);
+	let wake = if sends_wake_info(via, view_only) { host.wake_info.as_ref().and_then(|f| f()) } else { None };
+	let wake_msg = wake.as_ref().map(|(mac, credential)| DataMsg::WakeInfo {
+		mac: mac.clone(),
+		credential: *credential,
+		port: pulsar_core::wake::PS5_DDP_PORT,
+	});
+	let (out_tx, out_rx) = mpsc::channel::<DataMsg>(256);
+	let blocked = crate::pairing::list_session(host.pairing.as_deref(), pubkey.as_ref(), |by_user| {
+		let inherited = by_user || (unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k)));
+		if let Some(k) = pubkey.filter(|_| !unasked && !view_only) {
+			host.note_blocked(&k, false);
+		}
+		let blocked = Arc::new(AtomicBool::new(!view_only && (host.start_view_only.load(Ordering::SeqCst) || inherited)));
+		host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), key: pubkey, blocked: blocked.clone(), wake: wake_msg });
+		blocked
+	});
 	let info = PeerInfo {
 		session: sid,
 		peer: peer.clone(),
 		name: String::new(),
 		transport: if relayed { "relay" } else { "direct" },
 		view_only,
-		blocked: blocked_at_start,
+		blocked: blocked.load(Ordering::SeqCst),
 	};
 	tracing::info!(%peer, ?via, view_only, transport = info.transport, "client connected");
 	// A watcher proved nothing: it gives no grace to the next connect.
 	let graced = match pubkey {
 		Some(k) if !view_only => {
-			if !unasked {
-				host.note_blocked(&k, false);
-			}
 			host.preauth_add(k);
 			Some(k)
 		}
@@ -874,18 +886,9 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		}
 	}
 	(host.events)(HostEvent::SessionStarted { peer: info, via });
-	let wake = if sends_wake_info(via, view_only) { host.wake_info.as_ref().and_then(|f| f()) } else { None };
 
 	let kick = Arc::new(Notify::new());
 	host.sessions.lock().unwrap().insert(sid, kick.clone());
-	let (out_tx, out_rx) = mpsc::channel::<DataMsg>(256);
-	let blocked = Arc::new(AtomicBool::new(blocked_at_start));
-	let wake_msg = wake.as_ref().map(|(mac, credential)| DataMsg::WakeInfo {
-		mac: mac.clone(),
-		credential: *credential,
-		port: pulsar_core::wake::PS5_DDP_PORT,
-	});
-	host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), key: pubkey, blocked: blocked.clone(), wake: wake_msg });
 	let ctx = Arc::new(Ctx {
 		sid,
 		wake,
@@ -957,6 +960,10 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 				pubkey,
 				if view_only { None } else { Some(via) },
 				allowed.clone(),
+				{
+					let host = host.clone();
+					move || pubkey.is_some_and(|k| host.take_noted(&k))
+				},
 				ctx.out.clone(),
 				{
 					let (host, peer) = (host.clone(), peer.clone());

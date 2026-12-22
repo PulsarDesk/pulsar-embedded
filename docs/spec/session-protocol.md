@@ -142,6 +142,8 @@ proved the connect password or a 2FA code; it grants no access) have budgets of 
 
 A client without control (let in to watch, or its controls are blocked) keeps the stream, the game list and
 chat. Its files, clipboard and launches are refused, like its input, and pairing asks the person at the host.
+A block set by hand on a paired device is stored in `paired_devices.json` and holds for all its sessions,
+however they were let in, until it is lifted or the pairing is removed at the host; `Unpair` does not lift it.
 
 2FA: when `Config::totp_secret` is set and the session came in by password, unattended or pairing (not
 by the operator's Allow, not by PreAuth) the host requires a TOTP code before accepting

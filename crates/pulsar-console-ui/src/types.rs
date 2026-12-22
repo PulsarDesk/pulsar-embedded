@@ -181,6 +181,10 @@ pub enum Action {
 		id: String,
 		name: String,
 	},
+	/// Give a blocked paired device (its key) its controls back.
+	GiveBackPaired {
+		key: String,
+	},
 	/// Stop trusting one device that paired with this console's host (its key), or all of them
 	/// (`None`).
 	ForgetPaired {
@@ -1296,4 +1300,8 @@ pub struct PairedDevice {
 	pub id: String,
 	/// Unix seconds of its last connection (else when it paired); 0 = unknown.
 	pub last_seen_unix: u64,
+	/// Its controls are blocked until they are given back.
+	pub blocked: bool,
+	/// It removed the pairing itself: only its block is left.
+	pub left: bool,
 }

@@ -17,7 +17,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +38,8 @@ struct StubHost {
 	incoming: Mutex<Option<pulsar_console_ui::IncomingRequest>>,
 	session: bool,
 	paired: Mutex<usize>,
+	/// The first paired device's controls are blocked.
+	paired_blocked: AtomicBool,
 }
 
 impl HostControl for StubHost {
@@ -95,6 +97,8 @@ impl HostControl for StubHost {
 				name: ["Laptop", "Gaming PC", "Phone", "Tablet"][i % 4].to_string(),
 				id: "214 365 870".to_string(),
 				last_seen_unix: now - 3600 * (i as u64 * 7 + 1),
+				blocked: i == 0 && self.paired_blocked.load(Ordering::SeqCst),
+				left: false,
 			})
 			.collect()
 	}
@@ -117,6 +121,11 @@ impl HostControl for StubHost {
 
 	fn set_totp(&self, secret: Option<String>) {
 		println!("host: two-factor {}", if secret.is_some() { "on" } else { "off" });
+	}
+
+	fn give_back_paired(&self, key: &str) {
+		println!("host: controls given back to paired device {key}");
+		self.paired_blocked.store(false, Ordering::SeqCst);
 	}
 
 	fn forget_paired(&self, key: Option<&str>) {
@@ -346,6 +355,7 @@ async fn main() {
 			incoming: Mutex::new(value("--incoming").map(|peer| pulsar_console_ui::IncomingRequest { id: 1, peer, pair: flag("--incoming-pair") })),
 			session: flag("--host-session"),
 			paired: Mutex::new(value("--paired").and_then(|n| n.parse().ok()).unwrap_or(0)),
+			paired_blocked: AtomicBool::new(true),
 		});
 		let options = Options { dir, console_name: "PS5 (simulated)".to_string(), version: env!("CARGO_PKG_VERSION").to_string() };
 		tokio::spawn(app::run(current, events_rx, host, options));

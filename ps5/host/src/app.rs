@@ -61,6 +61,8 @@ pub trait HostControl: Send + Sync + 'static {
 	fn set_relay(&self, relay: &str);
 	/// The devices paired with the host (they connect without a password), seen last first.
 	fn paired_devices(&self) -> Vec<PairedDevice>;
+	/// Give a blocked paired device (its key) its controls back.
+	fn give_back_paired(&self, key: &str);
 	/// Stop trusting one of them (its key), or all (`None`).
 	fn forget_paired(&self, key: Option<&str>);
 	/// Devices must also send a two-factor code (the host has a secret).
@@ -2602,6 +2604,11 @@ impl Brain {
 			Action::ForgetHost { id } => {
 				self.saved.retain(|h| h.id != id);
 				self.persist();
+			}
+			Action::GiveBackPaired { key } => {
+				self.host.give_back_paired(&key);
+				self.paired = self.host.paired_devices();
+				self.paired_at = Instant::now();
 			}
 			Action::ForgetPaired { key } => {
 				self.host.forget_paired(key.as_deref());

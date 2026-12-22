@@ -502,6 +502,16 @@ impl HostManager {
 	}
 }
 
+/// The host switched the controls of these sessions.
+fn mark_blocked(st: &mut Status, sessions: &[u64], blocked: bool) {
+	for (_, s) in st.session.iter_mut().chain(st.others.iter_mut()).filter(|(id, _)| sessions.contains(id)) {
+		s.blocked = blocked;
+	}
+	if st.session.as_ref().is_some_and(|(id, _)| sessions.contains(id)) {
+		st.blocked = blocked;
+	}
+}
+
 impl HostControl for HostManager {
 	fn state(&self) -> HostState {
 		let st = self.status.lock().unwrap();
@@ -700,9 +710,10 @@ impl HostControl for HostManager {
 
 	fn set_blocked(&self, blocked: bool) {
 		let mut st = self.status.lock().unwrap();
-		if let (Some((id, s)), Some(host)) = (st.session.as_mut(), self.host.lock().unwrap().as_ref()) {
-			host.set_blocked(*id, blocked);
-			s.blocked = blocked;
+		let id = st.session.as_ref().map(|(id, _)| *id);
+		if let (Some(id), Some(host)) = (id, self.host.lock().unwrap().as_ref()) {
+			let changed = host.set_blocked(id, blocked);
+			mark_blocked(&mut st, &changed, blocked);
 			log!("hosting: controls {}", if blocked { "blocked" } else { "given back" });
 		}
 		st.blocked = blocked;
@@ -714,12 +725,9 @@ impl HostControl for HostManager {
 		let Some((_, s)) = all.session.iter_mut().chain(all.others.iter_mut()).find(|(sid, _)| *sid == id) else { return };
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
 			// A watcher given the controls plays on devices of its own (the engine seats it at its first input).
-			host.set_blocked(id, blocked);
-			s.blocked = blocked;
 			log!("hosting: controls of {} {}", s.peer, if blocked { "blocked" } else { "given" });
-		}
-		if all.session.as_ref().is_some_and(|(sid, _)| *sid == id) {
-			all.blocked = blocked;
+			let changed = host.set_blocked(id, blocked);
+			mark_blocked(all, &changed, blocked);
 		}
 	}
 
@@ -802,13 +810,19 @@ impl HostControl for HostManager {
 	}
 
 	fn paired_devices(&self) -> Vec<pulsar_console_ui::PairedDevice> {
-		let mut list: Vec<_> = pulsar_host_engine::pairing::paired_devices(DIR)
+		use pulsar_host_engine::pairing;
+		let left = pairing::left_blocked(DIR).into_iter().map(|d| (d, true));
+		let mut list: Vec<_> = pairing::paired_devices(DIR)
 			.into_iter()
-			.map(|d| pulsar_console_ui::PairedDevice {
+			.map(|d| (d, false))
+			.chain(left)
+			.map(|(d, left)| pulsar_console_ui::PairedDevice {
 				last_seen_unix: d.last_seen.max(d.paired_at) / 1000,
 				key: d.key,
 				name: d.name,
 				id: d.id,
+				blocked: d.blocked,
+				left,
 			})
 			.collect();
 		list.sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
@@ -833,6 +847,18 @@ impl HostControl for HostManager {
 			host.set_access(unattended, &password, &totp);
 		}
 		log!("two-factor code: {}", if totp.is_empty() { "off" } else { "on" });
+	}
+
+	fn give_back_paired(&self, key: &str) {
+		let mut st = self.status.lock().unwrap();
+		match self.host.lock().unwrap().as_ref() {
+			Some(host) => {
+				let changed = host.give_back(key);
+				mark_blocked(&mut st, &changed, false);
+			}
+			None => pulsar_host_engine::pairing::give_back(DIR, key),
+		}
+		log!("paired device: controls given back");
 	}
 
 	fn forget_paired(&self, key: Option<&str>) {

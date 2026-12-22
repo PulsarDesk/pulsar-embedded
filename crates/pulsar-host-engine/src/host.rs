@@ -155,7 +155,8 @@ pub(crate) struct HostShared {
 	pub pairing: Option<std::path::PathBuf>,
 	/// Devices let in: key -> (live sessions, when the last one was let in). See `preauthorized`.
 	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
-	/// Devices whose controls the host's user took. See [`HostShared::keeps_blocked`].
+	/// Devices whose controls the host's user took and that are not on the paired list (it keeps its own). See
+	/// [`HostShared::keeps_blocked`].
 	blocked_keys: Mutex<std::collections::HashSet<[u8; 32]>>,
 	/// Player numbers in use: the session that has each (see `session::player_for`).
 	pub players: Mutex<[Option<u64>; crate::backend::MAX_PLAYERS]>,
@@ -203,6 +204,59 @@ impl HostShared {
 		} else {
 			g.remove(key);
 		}
+	}
+
+	/// This device was noted as blocked: its pairing keeps that from now on (see [`crate::pairing`]).
+	pub(crate) fn take_noted(&self, key: &[u8; 32]) -> bool {
+		self.blocked_keys.lock().unwrap().remove(key)
+	}
+
+	/// See [`Host::set_blocked`]. The paired list keeps it for its devices, `blocked_keys` for the others.
+	fn change_block(&self, session: Option<u64>, key: Option<[u8; 32]>, blocked: bool) -> Vec<u64> {
+		let mut changed = Vec::new();
+		let mut live = |listed: bool| {
+			if let Some(key) = &key {
+				self.note_blocked(key, blocked && !listed);
+			}
+			changed = self.switch_control(session, key.filter(|_| listed), blocked);
+		};
+		match (&self.pairing, &key) {
+			(Some(path), Some(k)) => crate::pairing::set_block(path, k, blocked, live),
+			_ => live(false),
+		}
+		changed
+	}
+
+	/// Switch the controls of this session and of every session of the device `key`.
+	fn switch_control(&self, session: Option<u64>, key: Option<[u8; 32]>, blocked: bool) -> Vec<u64> {
+		use std::sync::atomic::Ordering;
+		let links: Vec<_> = self
+			.links
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|(id, l)| Some(**id) == session || (key.is_some() && l.key == key))
+			.map(|(id, l)| (*id, l.blocked.clone(), l.out.clone(), l.wake.clone()))
+			.collect();
+		for (id, flag, out, wake) in &links {
+			let player = self.players.lock().unwrap().iter().position(|p| *p == Some(*id));
+			// Under the input lock: the session's input handler checks the flag under it too, so no event slips in
+			// after the release.
+			let mut input = self.input.lock().unwrap();
+			let was = flag.swap(blocked, Ordering::SeqCst);
+			if blocked && !was {
+				if let Some(p) = player {
+					input.release_player(p as u8);
+				}
+			}
+			drop(input);
+			if !blocked && was {
+				if let Some(msg) = wake {
+					let _ = out.try_send(msg.clone());
+				}
+			}
+		}
+		links.into_iter().map(|(id, ..)| id).collect()
 	}
 
 	/// A session of this device that nobody let in by hand (paired, unattended, here a moment ago) starts
@@ -549,31 +603,20 @@ impl Host {
 	/// holds down (keys, buttons, pads), so nothing stays pressed on this host; giving them sends the wake details
 	/// a trusted session may have (held back while it had no control). A session that watches a shared stream
 	/// plays on devices of its own once it has the controls (with a sink that takes several players).
-	pub fn set_blocked(&self, session: u64, blocked: bool) {
-		use std::sync::atomic::Ordering;
-		let Some((flag, out, wake, key)) =
-			self.shared.links.lock().unwrap().get(&session).map(|l| (l.blocked.clone(), l.out.clone(), l.wake.clone(), l.key))
-		else {
-			return;
-		};
-		if let Some(key) = key {
-			self.shared.note_blocked(&key, blocked);
-		}
-		let player = self.shared.players.lock().unwrap().iter().position(|p| *p == Some(session));
-		// Under the input lock: the session's input handler checks the flag under it too, so no event slips in after
-		// the release.
-		let mut input = self.shared.input.lock().unwrap();
-		let was = flag.swap(blocked, Ordering::SeqCst);
-		if blocked && !was {
-			if let Some(p) = player {
-				input.release_player(p as u8);
-			}
-		}
-		drop(input);
-		if !blocked && was {
-			if let Some(msg) = wake {
-				let _ = out.try_send(msg);
-			}
+	///
+	/// For a paired device this covers all its sessions, and a block stays until the controls are given back, here
+	/// or with [`Host::give_back`]: across reconnects and restarts, however the device comes in. Returns the sessions
+	/// changed.
+	pub fn set_blocked(&self, session: u64, blocked: bool) -> Vec<u64> {
+		let Some(key) = self.shared.links.lock().unwrap().get(&session).map(|l| l.key) else { return Vec::new() };
+		self.shared.change_block(Some(session), key, blocked)
+	}
+
+	/// Give a blocked paired device (its key, hex) its controls back. Returns the live sessions changed.
+	pub fn give_back(&self, key_hex: &str) -> Vec<u64> {
+		match crate::pairing::parse_key(key_hex) {
+			Some(key) => self.shared.change_block(None, Some(key), false),
+			None => Vec::new(),
 		}
 	}
 

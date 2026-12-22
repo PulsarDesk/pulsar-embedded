@@ -9,6 +9,8 @@
 //!   a host without an approver says no, and so does a view-only session. A session whose controls
 //!   are blocked is asked for too, however it came in: a paired device comes back without a password;
 //! * a paired key skips the password and the approver, not the host's 2FA;
+//! * the host's user can block a paired device's control ([`crate::Host::set_blocked`]): kept here, so all its
+//!   sessions start without control, however they came in, until the user gives it back or removes the pairing;
 //! * the list is `paired_devices.json` next to `config.json`, read fresh for every connection,
 //!   so a device forgotten in the app's settings is refused at its next connect.
 
@@ -50,12 +52,19 @@ pub struct PairedDevice {
 	/// Unix milliseconds of the last connection the pairing let in (0 = none yet).
 	#[serde(default)]
 	pub last_seen: u64,
+	/// The host's user blocked its control: its sessions may only watch, until it is given back.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub blocked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TrustStore {
 	#[serde(default)]
 	devices: Vec<PairedDevice>,
+	/// Blocked devices that unpaired THEMSELVES. Not trusted; kept so that a client cannot shed the block by
+	/// unpairing. A list of its own: a host that does not know it trusts nobody in it.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	left_blocked: Vec<PairedDevice>,
 }
 
 /// Longest name kept (the client chooses it) and most devices kept (one more drops the one seen
@@ -110,21 +119,61 @@ impl TrustStore {
 			d.id = clip(id);
 			return;
 		}
+		// Pairing again does not lift the block.
+		let left = self.left_blocked.len();
+		self.left_blocked.retain(|d| d.key != k);
+		let blocked = self.left_blocked.len() != left;
 		if self.devices.len() >= MAX_DEVICES {
-			if let Some(i) =
-				self.devices.iter().enumerate().min_by_key(|(_, d)| d.last_seen.max(d.paired_at)).map(|(i, _)| i)
-			{
+			let oldest = |d: &PairedDevice| (d.blocked, d.last_seen.max(d.paired_at));
+			if let Some(i) = self.devices.iter().enumerate().min_by_key(|(_, d)| oldest(d)).map(|(i, _)| i) {
 				self.devices.remove(i);
 			}
 		}
-		self.devices.push(PairedDevice { key: k, name: clip(name), id: clip(id), paired_at: now, last_seen: 0 });
+		self.devices.push(PairedDevice { key: k, name: clip(name), id: clip(id), paired_at: now, last_seen: 0, blocked });
 	}
 
-	fn remove(&mut self, key: &[u8; 32]) -> bool {
-		let k = key_hex(key);
-		let before = self.devices.len();
+	/// The host's user removes the device: its block goes too.
+	fn remove_hex(&mut self, key_hex: &str) -> bool {
+		let k = key_hex.trim().to_ascii_lowercase();
+		let before = self.devices.len() + self.left_blocked.len();
 		self.devices.retain(|d| d.key != k);
-		self.devices.len() != before
+		self.left_blocked.retain(|d| d.key != k);
+		self.devices.len() + self.left_blocked.len() != before
+	}
+
+	/// The device asked to be forgotten: stop trusting it, but keep a block the host's user set.
+	fn leave(&mut self, key: &[u8; 32]) -> bool {
+		let k = key_hex(key);
+		let Some(i) = self.devices.iter().position(|d| d.key == k) else { return false };
+		let d = self.devices.remove(i);
+		if d.blocked {
+			self.left_blocked.push(d);
+		}
+		true
+	}
+
+	fn is_blocked(&self, key: &[u8; 32]) -> bool {
+		let k = key_hex(key);
+		self.devices.iter().any(|d| d.key == k && d.blocked) || self.left_blocked.iter().any(|d| d.key == k)
+	}
+
+	/// Is there an entry for this key, trusted or only blocked?
+	fn is_listed(&self, key: &[u8; 32]) -> bool {
+		self.is_trusted(key) || self.is_blocked(key)
+	}
+
+	/// Block a listed device's control or give it back; returns whether that changed anything.
+	fn set_blocked(&mut self, key: &[u8; 32], on: bool) -> bool {
+		if !self.is_listed(key) || self.is_blocked(key) == on {
+			return false;
+		}
+		let k = key_hex(key);
+		// Given back and not paired: nothing left to keep.
+		self.left_blocked.retain(|d| d.key != k);
+		if let Some(d) = self.devices.iter_mut().find(|d| d.key == k) {
+			d.blocked = on;
+		}
+		true
 	}
 }
 
@@ -139,15 +188,21 @@ pub fn paired_devices(dir: impl AsRef<Path>) -> Vec<PairedDevice> {
 	TrustStore::load(&path_in(dir)).devices
 }
 
-/// Forget every paired device; returns how many there were. Their next connect needs a password
+/// Blocked devices that removed the pairing themselves: not trusted, only their block is left.
+pub fn left_blocked(dir: impl AsRef<Path>) -> Vec<PairedDevice> {
+	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	TrustStore::load(&path_in(dir)).left_blocked
+}
+
+/// Forget every paired device, and the blocks with them; returns how many there were. Their next connect needs a password
 /// (or the approver) again.
 pub fn forget_all(dir: impl AsRef<Path>) -> usize {
 	let path = path_in(dir);
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(&path);
-	let n = s.devices.len();
+	let n = s.devices.len() + s.left_blocked.len();
 	if n > 0 {
-		s.devices.clear();
+		s = TrustStore::default();
 		s.save(&path);
 		let _ = std::fs::remove_file(path.with_file_name(KNOWN_FILE));
 		tracing::info!(n, "pairing: every paired device forgotten");
@@ -155,25 +210,69 @@ pub fn forget_all(dir: impl AsRef<Path>) -> usize {
 	n
 }
 
-/// Forget one paired device by its key (hex, as [`PairedDevice::key`]); false when it was not
-/// paired.
+/// Forget one paired device by its key (hex, as [`PairedDevice::key`]), its block too; false when it
+/// was not listed.
 pub fn forget(dir: impl AsRef<Path>, key_hex: &str) -> bool {
 	let path = path_in(dir);
-	let k = key_hex.trim().to_ascii_lowercase();
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(&path);
-	let before = s.devices.len();
-	s.devices.retain(|d| d.key != k);
-	let removed = s.devices.len() != before;
+	let removed = s.remove_hex(key_hex);
 	if removed {
 		s.save(&path);
 		let known = path.with_file_name(KNOWN_FILE);
 		let mut s = TrustStore::load(&known);
-		s.devices.retain(|d| d.key != k);
+		s.remove_hex(key_hex);
 		s.save(&known);
 		tracing::info!("pairing: one paired device forgotten");
 	}
 	removed
+}
+
+/// Give a blocked device its control back while no host runs (else [`crate::Host::give_back`]).
+pub fn give_back(dir: impl AsRef<Path>, key_hex: &str) {
+	if let Some(key) = parse_key(key_hex) {
+		set_block(&path_in(dir), &key, false, |_| {});
+	}
+}
+
+pub(crate) fn parse_key(hex: &str) -> Option<[u8; 32]> {
+	let hex = hex.trim();
+	if hex.len() != 64 {
+		return None;
+	}
+	let mut k = [0u8; 32];
+	for (i, b) in k.iter_mut().enumerate() {
+		*b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+	}
+	Some(k)
+}
+
+/// The host's user blocks a device's control (`on`) or gives it back. A listed device keeps that across
+/// reconnects and restarts. `live` changes the live sessions, under the store's lock: all of the device's when it
+/// is told `true`, else (nothing to keep) only the one the user chose.
+pub(crate) fn set_block(path: &Path, key: &[u8; 32], on: bool, live: impl FnOnce(bool)) {
+	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(path);
+	if !s.is_listed(key) || !(on || s.is_blocked(key)) {
+		live(false);
+		return;
+	}
+	let changed = s.set_blocked(key, on);
+	if changed {
+		s.save(path);
+		tracing::info!(on, "pairing: control block of a device changed");
+	}
+	live(true);
+	if changed && TrustStore::load(path).is_blocked(key) != on {
+		tracing::warn!("pairing: the control block could not be saved");
+	}
+}
+
+/// List a new session under the store's lock. `list` gets whether the host's user blocked this device's control:
+/// a block set at the same moment is either seen here or finds the session listed.
+pub(crate) fn list_session<T>(path: Option<&Path>, key: Option<&[u8; 32]>, list: impl FnOnce(bool) -> T) -> T {
+	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	list(path.zip(key).is_some_and(|(p, k)| TrustStore::load(p).is_blocked(k)))
 }
 
 pub(crate) fn is_paired(path: &Path, key: &[u8; 32]) -> bool {
@@ -209,20 +308,26 @@ pub(crate) fn touch(path: &Path, key: &[u8; 32]) {
 	}
 }
 
-fn add(path: &Path, key: &[u8; 32], name: &str, id: &str) {
+/// Trust the key. `blocked`: the host's user blocked this device before it paired, so the block is kept with the
+/// pairing from now on.
+fn add(path: &Path, key: &[u8; 32], name: &str, id: &str, blocked: impl FnOnce() -> bool) {
 	{
 		let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 		let mut s = TrustStore::load(path);
 		s.add(key, name, id, now_ms());
+		if blocked() {
+			s.set_blocked(key, true);
+		}
 		s.save(path);
 	}
 	tracing::info!(%id, %name, "pairing: client key trusted");
 }
 
-pub(crate) fn remove(path: &Path, key: &[u8; 32]) {
+/// The device's own wish (`Unpair`): it must not lift a block (`TrustStore::leave`).
+fn leave(path: &Path, key: &[u8; 32]) {
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(path);
-	if s.remove(key) {
+	if s.leave(key) {
 		s.save(path);
 		tracing::info!("pairing: client key no longer trusted");
 	}
@@ -247,13 +352,16 @@ enum State {
 }
 
 /// The session's `DataHandlers::on_pair`. `path` = `None`: this host keeps no list (an
-/// in-memory config). `via` = `None`: a view-only session (it never pairs). `control`: see [`may_pair`].
+/// in-memory config). `via` = `None`: a view-only session (it never pairs). `control`: see [`may_pair`];
+/// `blocked`: see [`add`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn on_pair(
 	path: Option<PathBuf>,
 	peer: String,
 	pubkey: Option<[u8; 32]>,
 	via: Option<AuthVia>,
 	control: impl Fn() -> bool + Send + 'static,
+	blocked: impl Fn() -> bool + Clone + Send + 'static,
 	out: mpsc::Sender<DataMsg>,
 	ask: Ask,
 ) -> Box<dyn FnMut(DataMsg) + Send> {
@@ -268,7 +376,7 @@ pub(crate) fn on_pair(
 		};
 		match m {
 			DataMsg::Unpair => {
-				remove(path, &key);
+				leave(path, &key);
 				*state.lock().unwrap() = State::Done(false, "");
 				reply(false, "");
 			}
@@ -291,7 +399,7 @@ pub(crate) fn on_pair(
 				// A key that is paired already only refreshes its name (it may have come in by the reconnect
 				// grace, which by itself would ask the person at the host).
 				if may_pair(via, control()) || is_paired(path, &key) {
-					add(path, &key, &name, &peer);
+					add(path, &key, &name, &peer, &blocked);
 					*st = State::Done(true, "");
 					reply(true, "");
 					return;
@@ -304,7 +412,7 @@ pub(crate) fn on_pair(
 				};
 				*st = State::Asking;
 				drop(st);
-				let (state, out, path, peer) = (state.clone(), out.clone(), path.to_path_buf(), peer.clone());
+				let (state, out, path, peer, blocked) = (state.clone(), out.clone(), path.to_path_buf(), peer.clone(), blocked.clone());
 				tokio::spawn(async move {
 					// The client waits about 60 s for the answer; the prompt is not left open longer.
 					let yes = matches!(
@@ -312,7 +420,7 @@ pub(crate) fn on_pair(
 						Ok(Approval::Allow | Approval::ViewOnly)
 					);
 					if yes {
-						add(&path, &key, &name, &peer);
+						add(&path, &key, &name, &peer, blocked);
 					} else {
 						tracing::info!(%peer, "pairing refused at the host");
 					}
@@ -329,6 +437,10 @@ pub(crate) fn on_pair(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn add(path: &Path, key: &[u8; 32], name: &str, id: &str) {
+		super::add(path, key, name, id, || false);
+	}
 
 	fn dir(name: &str) -> PathBuf {
 		let d = std::env::temp_dir().join(format!("pulsar-pairing-{name}-{}", std::process::id()));
@@ -353,7 +465,7 @@ mod tests {
 		assert_eq!(list[0].key.len(), 64);
 		touch(&p, &a);
 		assert!(paired_devices(&d)[0].last_seen > 0);
-		remove(&p, &b);
+		leave(&p, &b);
 		assert!(!is_paired(&p, &b));
 		add(&p, &b, "again", "x");
 		assert!(forget(&d, &key_hex(&b).to_uppercase()));
@@ -363,6 +475,88 @@ mod tests {
 		assert!(!is_paired(&p, &a));
 		assert_eq!(forget_all(&d), 0);
 		let _ = std::fs::remove_dir_all(&d);
+	}
+
+	#[test]
+	fn a_block_is_kept_for_listed_devices_only() {
+		let d = dir("block");
+		let p = path_in(&d);
+		let (a, b) = ([1u8; 32], [2u8; 32]);
+		let set = |key: &[u8; 32], on| {
+			let mut all = None;
+			set_block(&p, key, on, |every| all = Some(every));
+			all.expect("the live sessions are always changed")
+		};
+		let blocked = |key: &[u8; 32]| list_session(Some(&p), Some(key), |b| b);
+		assert!(!set(&a, true), "not paired: only the one session");
+		assert!(!p.exists(), "and nothing is written");
+		add(&p, &a, "Laptop", "x");
+		add(&p, &b, "Tablet", "x");
+		assert!(!set(&a, false), "not blocked by the user: only the one session");
+		assert!(set(&a, true) && blocked(&a) && !blocked(&b));
+		assert!(paired_devices(&d)[0].blocked);
+		// Connecting and pairing again keep it.
+		touch(&p, &a);
+		add(&p, &a, "Laptop 2", "y");
+		assert!(blocked(&a));
+		assert!(set(&a, false) && !blocked(&a) && is_paired(&p, &a));
+		// Removing the pairing removes the block.
+		set(&a, true);
+		assert!(forget(&d, &key_hex(&a)) && !blocked(&a));
+		add(&p, &a, "Laptop", "x");
+		assert!(!blocked(&a));
+		// Blocked before it paired: kept from then on.
+		super::add(&p, &a, "Laptop", "x", || true);
+		assert!(blocked(&a));
+		assert!(!list_session(None, Some(&a), |b| b) && !list_session(Some(&p), None, |b| b));
+		let _ = std::fs::remove_dir_all(&d);
+	}
+
+	#[test]
+	fn a_client_cannot_shed_its_block() {
+		let d = dir("leave");
+		let p = path_in(&d);
+		let (a, b) = ([1u8; 32], [2u8; 32]);
+		let blocked = |key: &[u8; 32]| list_session(Some(&p), Some(key), |b| b);
+		add(&p, &a, "Laptop", "x");
+		add(&p, &b, "Tablet", "x");
+		set_block(&p, &a, true, |_| {});
+		leave(&p, &a);
+		leave(&p, &b);
+		assert!(!is_paired(&p, &a) && blocked(&a) && !blocked(&b));
+		assert!(paired_devices(&d).is_empty());
+		assert_eq!(left_blocked(&d).len(), 1);
+		add(&p, &a, "Laptop", "x");
+		assert!(is_paired(&p, &a) && blocked(&a) && left_blocked(&d).is_empty());
+		// The host's user lifts it, by the key alone too.
+		leave(&p, &a);
+		give_back(&d, "nonsense");
+		give_back(&d, &key_hex(&a));
+		assert!(!blocked(&a) && left_blocked(&d).is_empty());
+		add(&p, &a, "Laptop", "x");
+		set_block(&p, &a, true, |_| {});
+		leave(&p, &a);
+		assert_eq!(forget_all(&d), 1);
+		assert!(!blocked(&a));
+		// Many new pairings do not push a blocked device out.
+		let mut s = TrustStore::default();
+		s.add(&a, "Laptop", "x", 1);
+		s.set_blocked(&a, true);
+		for i in 0..MAX_DEVICES as u8 + 3 {
+			s.add(&[i.wrapping_add(2); 32], "d", "x", 100 + i as u64);
+		}
+		assert!(s.is_blocked(&a) && s.devices.len() == MAX_DEVICES);
+		let _ = std::fs::remove_dir_all(&d);
+	}
+
+	/// A file of an older Pulsar loads as it is and is written back the same.
+	#[test]
+	fn an_old_store_loads_unchanged() {
+		let a = [1u8; 32];
+		let old = format!(r#"{{"devices":[{{"key":"{}","name":"PC","id":"1","paired_at":5,"last_seen":6}}]}}"#, key_hex(&a));
+		let s: TrustStore = serde_json::from_str(&old).unwrap();
+		assert!(s.is_trusted(&a) && !s.is_blocked(&a) && s.left_blocked.is_empty());
+		assert_eq!(serde_json::to_string(&s).unwrap(), old);
 	}
 
 	#[test]
@@ -403,7 +597,7 @@ mod tests {
 		let key = [7u8; 32];
 		let (tx, mut rx) = mpsc::channel(8);
 		let nobody = || -> Ask { Box::new(|_| None) };
-		let mut h = on_pair(Some(p.clone()), "123 456 789".into(), Some(key), Some(AuthVia::OneTime), || true, tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "123 456 789".into(), Some(key), Some(AuthVia::OneTime), || true, || false, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: "Laptop".into() });
 		h(DataMsg::PairRequest { name: "Laptop".into() });
 		for _ in 0..2 {
@@ -415,25 +609,25 @@ mod tests {
 		assert!(!is_paired(&p, &key));
 
 		// Let in by the approver, and nobody to ask now: no pairing.
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::Operator), || true, tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::Operator), || true, || false, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, ref reason }) if reason == "denied"));
 		assert!(!is_paired(&p, &key));
 
 		// No list, or a client without a static key.
-		let mut h = on_pair(None, "x".into(), Some(key), Some(AuthVia::OneTime), || true, tx.clone(), nobody());
+		let mut h = on_pair(None, "x".into(), Some(key), Some(AuthVia::OneTime), || true, || false, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, ref reason }) if reason == "unsupported"));
 
 		// Already paired: a session let in by the grace refreshes it without asking.
 		add(&p, &key, "Laptop", "x");
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::PreAuth), || true, tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::PreAuth), || true, || false, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: "Laptop 2".into() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: true, .. })));
-		remove(&p, &key);
+		leave(&p, &key);
 
 		// A view-only session never pairs, even with a password behind it.
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), None, || true, tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), None, || true, || false, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, .. })));
 		assert!(!is_paired(&p, &key));
@@ -455,7 +649,7 @@ mod tests {
 					Some(Box::pin(async move { answer }))
 				})
 			};
-			let mut h = on_pair(Some(p.clone()), "1 2 3".into(), Some(key), Some(AuthVia::Unattended), || true, tx.clone(), ask);
+			let mut h = on_pair(Some(p.clone()), "1 2 3".into(), Some(key), Some(AuthVia::Unattended), || true, || false, tx.clone(), ask);
 			h(DataMsg::PairRequest { name: "Couch tablet".into() });
 			let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap();
 			assert!(matches!(got, Some(DataMsg::PairResult { paired: p, .. }) if p == paired));

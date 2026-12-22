@@ -225,6 +225,8 @@ fn turkish_walkthrough() {
 			name: String::from("Laptop"),
 			id: String::from("214365870"),
 			last_seen_unix: NOW_UNIX - 7200,
+			blocked: false,
+			left: false,
 		}];
 	});
 	rig.press(buttons::DOWN);
@@ -250,6 +252,15 @@ fn turkish_walkthrough() {
 	rig.press(buttons::CROSS);
 	assert_eq!(rig.ui.screen(), Screen::Dialog, "forget one?");
 	rig.press(buttons::CIRCLE);
+	// Blocked, still paired and not.
+	for left in [false, true] {
+		rig.set(|st| (st.paired[0].blocked, st.paired[0].left) = (true, left));
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.ui.screen(), Screen::Dialog, "its menu");
+		rig.press(buttons::CIRCLE);
+	}
 	rig.set(|st| {
 		st.totp_setup = Some(TotpSetup {
 			uri: String::from("otpauth://totp/Pulsar:PS5?secret=JBSWY3DPEHPK3PXP&issuer=Pulsar"),

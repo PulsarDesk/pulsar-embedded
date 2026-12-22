@@ -103,12 +103,21 @@ impl RigOptions {
 }
 
 async fn rig(o: RigOptions) -> Option<Rig> {
-	let stream = recording(o.codec)?;
 	let relay = pulsar_relay::Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 	let relay_addr = relay.local_addr().unwrap().to_string();
 	tokio::spawn(relay.run());
+	rig_in(o, relay_addr, scratch()).await
+}
 
-	let dir = scratch();
+/// The host stops and starts again with the same relay and files.
+async fn restart(rig: Rig, o: RigOptions) -> Rig {
+	let Rig { host, relay, dir, .. } = rig;
+	host.stop().await;
+	rig_in(o, relay, dir).await.unwrap()
+}
+
+async fn rig_in(o: RigOptions, relay_addr: String, dir: PathBuf) -> Option<Rig> {
+	let stream = recording(o.codec)?;
 	let source = FileVideoSource::new(o.codec, stream, 60, 1920, 1080).unwrap().fake_rfi(o.fake_rfi);
 	if o.fail_first_open {
 		source.fail_next_open("the encoder is busy");
@@ -957,6 +966,122 @@ async fn connecting_again_does_not_give_blocked_controls_back() {
 	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.unwrap();
 	until("the third session", Duration::from_secs(5), || started(&rig).len() == 3).await;
 	assert!(!started(&rig)[2].blocked);
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_device_stays_blocked_until_the_controls_are_given_back() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	use pulsar_host_engine::{pairing, AuthVia};
+	let options = || {
+		let mut o = RigOptions::new(Codec::H264);
+		o.unattended = false;
+		o.password = "secret";
+		o
+	};
+	let ended = |rig: &Rig| rig.host_events().iter().filter(|e| matches!(e, HostEvent::SessionEnded { .. })).count();
+	let last_via = |rig: &Rig| rig.host_events().iter().rev().find_map(|e| match e {
+		HostEvent::SessionStarted { via, .. } => Some(*via),
+		_ => None,
+	});
+	let Some(rig) = rig(options()).await else { return };
+	let with_password = |rig: &Rig| {
+		let mut p = rig.params();
+		p.password = String::from("secret");
+		p
+	};
+	let client = Client::connect(&rig.client_config("a.key"), with_password(&rig), Box::new(Rec::default())).await.unwrap();
+	until("the first session", Duration::from_secs(5), || started(&rig).len() == 1).await;
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 1).await;
+	assert_eq!(rig.host.set_blocked(started(&rig)[0].session, true).len(), 1);
+	assert!(pairing::paired_devices(&rig.dir)[0].blocked);
+	client.disconnect().await;
+
+	// The host starts again: still blocked, in by the pairing.
+	let rig = restart(rig, options()).await;
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.unwrap();
+	until("the session after the restart", Duration::from_secs(5), || started(&rig).len() == 1).await;
+	assert_eq!(last_via(&rig), Some(AuthVia::Paired));
+	assert!(started(&rig)[0].blocked);
+	// It unpairs itself: no longer trusted, still blocked.
+	client.send_data(DataMsg::Unpair);
+	until("the pairing is gone", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).is_empty()).await;
+	assert_eq!(pairing::left_blocked(&rig.dir).len(), 1);
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || ended(&rig) == 1).await;
+	rig.host.forget_grace();
+
+	// In by the password: blocked too. Another device is not.
+	let client = Client::connect(&rig.client_config("a.key"), with_password(&rig), Box::new(Rec::default())).await.unwrap();
+	until("the session with the password", Duration::from_secs(5), || started(&rig).len() == 2).await;
+	assert_eq!(last_via(&rig), Some(AuthVia::Password));
+	assert!(started(&rig)[1].blocked);
+	// Given back from the list: the live session has the controls at once, and nothing is left of the block.
+	let key = pairing::left_blocked(&rig.dir)[0].key.clone();
+	assert_eq!(rig.host.give_back(&key), vec![started(&rig)[1].session]);
+	assert!(pairing::left_blocked(&rig.dir).is_empty());
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || ended(&rig) == 2).await;
+	rig.host.forget_grace();
+	let client = Client::connect(&rig.client_config("a.key"), with_password(&rig), Box::new(Rec::default())).await.unwrap();
+	until("the last session", Duration::from_secs(5), || started(&rig).len() == 3).await;
+	assert!(!started(&rig)[2].blocked);
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+/// Not paired: a block lasts until the device proves a password (or the host stops). "Start new connections
+/// without control" is not such a block and is never stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_block_by_hand_on_a_paired_device_is_stored() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	use pulsar_host_engine::pairing;
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.password = "secret";
+	o.approve = Some(pulsar_host_engine::Approval::Allow);
+	let Some(rig) = rig(o).await else { return };
+	let ended = |n: usize| {
+		let rig = &rig;
+		until("the session ends", Duration::from_secs(5), move || {
+			rig.host_events().iter().filter(|e| matches!(e, HostEvent::SessionEnded { .. })).count() == n
+		})
+	};
+	let connect = |key: &'static str| {
+		let mut p = rig.params();
+		p.password = String::from("secret");
+		let config = rig.client_config(key);
+		async move { Client::connect(&config, p, Box::new(Rec::default())).await.unwrap() }
+	};
+	let client = connect("a.key").await;
+	until("the first session", Duration::from_secs(5), || started(&rig).len() == 1).await;
+	rig.host.set_blocked(started(&rig)[0].session, true);
+	assert!(!rig.dir.join(pairing::FILE).exists());
+	client.disconnect().await;
+	ended(1).await;
+	rig.host.forget_grace();
+	let client = connect("a.key").await;
+	until("the second session", Duration::from_secs(5), || started(&rig).len() == 2).await;
+	assert!(!started(&rig)[1].blocked, "in by the password again");
+
+	// Blocked by hand, then paired by the person at the host: the pairing keeps the block.
+	rig.host.set_blocked(started(&rig)[1].session, true);
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 1).await;
+	assert!(pairing::paired_devices(&rig.dir)[0].blocked);
+	client.disconnect().await;
+	ended(2).await;
+
+	// Started without control by the setting: the pairing holds no block.
+	rig.host.set_start_view_only(true);
+	let client = connect("b.key").await;
+	until("the third session", Duration::from_secs(5), || started(&rig).len() == 3).await;
+	assert!(started(&rig)[2].blocked);
+	client.send_data(DataMsg::PairRequest { name: "Tablet".into() });
+	until("the pairing", Duration::from_secs(5), || pairing::paired_devices(&rig.dir).len() == 2).await;
+	assert!(!pairing::paired_devices(&rig.dir)[1].blocked);
 	client.disconnect().await;
 	rig.host.stop().await;
 }
