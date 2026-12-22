@@ -223,6 +223,35 @@ fn a_question_does_not_take_the_controller_from_a_stream() {
 	assert_eq!(rig.ui.mode(), ViewMode::StreamOnly);
 }
 
+/// A device's copy that could not begin here (no drive, no such folder): nothing of it is on this console, so "Continue"
+/// would do nothing here. The row says where it goes on.
+#[test]
+fn a_copy_that_could_not_begin_goes_on_at_the_other_device() {
+	use CopyReason::*;
+	for reason in [NoDrive, NoFolder, ReadOnly, Connection] {
+		let c = FileCopy { folder: String::new(), ..copy(7, "Big Game", CopyState::Paused(reason)) };
+		let text = copy_notice(Language::English, &c).unwrap();
+		assert!(!text.ends_with("then continue.") && !text.contains("goes on"), "{text}");
+		let mut st = hosting_state();
+		st.copies = Arc::new(vec![c.clone()]);
+		let mut rig = Rig::checked(st);
+		rig.press(buttons::DOWN);
+		open_from_tools(&mut rig, 3);
+		rig.press(buttons::CROSS);
+		rig.press(buttons::CROSS);
+		assert_eq!((rig.ui.screen(), rig.take()), (Screen::Dialog, vec![]), "its only row is Cancel, which asks");
+		// One that began can go on from here, and so can this console's own.
+		for c in [FileCopy { folder: "/mnt/usb0".into(), ..c.clone() }, FileCopy { hosting: false, ..c.clone() }, FileCopy { outgoing: true, ..c }] {
+			rig.press(buttons::CIRCLE);
+			rig.set(|s| s.copies = Arc::new(vec![c.clone()]));
+			rig.press(buttons::CROSS);
+			rig.press(buttons::CROSS);
+			assert_eq!(rig.take(), vec![Action::Copy { key: 7, what: CopyAction::Resume }]);
+			rig.press(buttons::CROSS);
+		}
+	}
+}
+
 /// The notifications of the console, when the app is not on screen.
 #[test]
 fn a_question_is_news_only_where_it_is_asked() {
@@ -249,7 +278,8 @@ fn every_state_is_translated() {
 		rig.press(buttons::CIRCLE);
 		rig.press(buttons::DOWN);
 	}
-	for q in [asks(900, "Copy q", true, true), asks(901, "Copy q", false, true), asks(902, "Copy q", false, false)] {
+	let not_begun = |reason| FileCopy { folder: String::new(), ..copy(899, "Copy n", CopyState::Paused(reason)) };
+	for q in [not_begun(CopyReason::NoDrive), not_begun(CopyReason::Connection), asks(900, "Copy q", true, true), asks(901, "Copy q", false, true), asks(902, "Copy q", false, false)] {
 		rig.set(|s| s.copies = Arc::new(vec![q.clone()]));
 		rig.press(buttons::CROSS);
 		assert_eq!(rig.ui.screen(), Screen::Dialog);

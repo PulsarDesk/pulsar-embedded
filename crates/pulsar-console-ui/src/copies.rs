@@ -63,15 +63,21 @@ impl FileCopy {
 	}
 }
 
+/// A device sends it to this console's host, which has nothing of it yet (no folder either): only that device can go on
+/// with it.
+fn not_begun(c: &FileCopy) -> bool {
+	c.hosting && !c.outgoing && c.folder.is_empty() && matches!(c.state, CopyState::Paused(_))
+}
+
 /// Why a copy stands, for the person at this console.
 fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
-	// (A copy that was not begun has no folder yet.)
 	let began = !c.folder.is_empty() && matches!(c.state, CopyState::Paused(_));
 	tr(
 		l,
 		match (r, c.outgoing) {
 			(CopyReason::Cancelled, _) => "Cancelled",
 			(CopyReason::User, _) => "Paused",
+			(CopyReason::Connection, _) if not_begun(c) => "Connection lost.",
 			(CopyReason::Connection, _) => "Connection lost. It goes on when the devices are connected again.",
 			(CopyReason::NoControl, _) if c.hosting => "Stopped: the device has no control of this PS5.",
 			(CopyReason::NoControl, _) => "Stopped: the host has not given this PS5 control.",
@@ -84,6 +90,7 @@ fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
 			(CopyReason::NoFolder, false) if began => "The folder is gone. Put it back, then continue.",
 			(CopyReason::NoFolder, false) => "This PS5 has no such folder.",
 			(CopyReason::NoFolder, true) => "The folder is not there on the other device.",
+			(CopyReason::NoDrive, false) if not_begun(c) => "The drive is not connected. Connect it, then continue on the other device.",
 			(CopyReason::NoDrive, false) => "The drive is not connected. Connect it again, then continue.",
 			(CopyReason::NoDrive, true) => "The drive is not connected to the other device. Connect it again, then continue.",
 			(CopyReason::Refused, _) => "The files were not accepted.",
@@ -191,7 +198,7 @@ fn choices(c: &FileCopy) -> Vec<(Choice, &'static str, Btn)> {
 		CopyState::Waiting | CopyState::Running if c.can_pause => vec![(Choice::Do(CopyAction::Pause), "Pause", Btn::Neutral), cancel],
 		CopyState::Waiting | CopyState::Running => vec![cancel],
 		// Without a connection it can only be given up.
-		CopyState::Paused(_) if !c.can_pause => vec![cancel],
+		CopyState::Paused(_) if !c.can_pause || not_begun(c) => vec![cancel],
 		CopyState::Paused(_) => vec![(Choice::Do(CopyAction::Resume), "Continue", Btn::Neutral), cancel],
 		CopyState::Failed(_) | CopyState::Done => vec![(Choice::Do(CopyAction::Remove), "Remove from the list", Btn::Neutral)],
 	}
