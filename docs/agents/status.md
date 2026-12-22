@@ -36,13 +36,18 @@ folder keeps its structure, and a copy goes on after a dropped connection, rest 
   `received`. Without `copies` a host takes no files.
 - **Client engine** (`ConnectParams::copies`): the same for a host that sends to the console, on each screen of a split.
 - **The app** (`ps5/host/src/copies.rs`): one list for both sides, on the screens and as notifications. The state is in
-  `/data/pulsar-ps5/transfers/{host,client}`, received files in `/data/pulsar-ps5/received`. Something there with the
-  same name stays: the new one gets a number. Copies nobody went on with for 14 days are dropped at the start.
+  `/data/pulsar-ps5/transfers/{host,client}`, received files in `/data/pulsar-ps5/received`. Copies nobody went on with for 14 days are dropped at the start.
 - Received files get mode 0755 (`FILE_MODE`, by the core's `Config::file_mode`): Windows sends no such bit, and the
   console starts nothing without it.
 - **Screens** (`crates/pulsar-console-ui/src/copies.rs`): the stream menu's Files row and the Files row in the hosting
   card's Options open the list, with Pause, Continue, Cancel and Remove. Progress comes four times a second and draws
-  nothing over a bare stream; a copy that ended or stopped shows a note there.
+  nothing over a bare stream; a copy that ended or stopped shows a note there. The question about a folder that exists
+  comes by itself on the home screen, once, with the focus on "Make a new copy"; over a stream it is a note, and the list
+  opens on it. It can be answered without a connection. The console has no screen yet that starts a copy, so today it only
+  shows that the other device is being asked.
+- **The relay's limits**: `RelayLimit` (a copy at the relay's data limit; "Continue" works in the next session only),
+  `RelayAuthThrottled` and `RelayFull` (`RelayTrouble`: on the host card and when a connection fails; the host asks such a
+  relay again once a minute).
 - **Older Pulsar on the other side**: single files as before, both ways, and its user reads in the chat why one did not
   arrive. They cannot go on or be paused, and folders do not go to it.
 - **PS5 calls**: `ps5_shims.c` replaces `futimens` and `fdatasync` (newest FreeBSD 11 calls) by `futimes` and `fsync`.
@@ -53,32 +58,29 @@ A client with control copies files and folders into any folder the file manager 
 `/mnt/usb0`, `/mnt/ext0/...`), paired or not, without a limit on size. The desktop client sends the folder that is open on
 the remote side (`Offer::dest`, as `FsList` names it, `data/homebrew`); at the top, where no folder is open, it sends "",
 which means `received`. Released versions cannot name a folder: their files go to `received`. Code:
-`crates/pulsar-host-engine/src/copies.rs`.
+`crates/pulsar-host-engine/src/copies.rs` (`Desk`), on pulsar-core's `accept`, `before_write` and `overwrite`.
 
-- **Refused, with the reason** in the host's list and as a chat line to the client (the transfer itself only says
-  "refused"): a folder that is not there, one that cannot be written to (tried with an empty file), a drive that is not
-  connected. Nothing goes to `received` instead.
+- **Not possible, with the reason on both sides**: `NoFolder` (not there), `ReadOnly` (cannot be written to, tried with an
+  empty file), `NoDrive` (the drive is not connected). The copy waits with that reason, and "Continue" tries again. Nothing
+  goes to `received` instead.
 - **Private folders** (`FsRoots`) are neither read nor written, whatever they are called: "..", links, another letter
   case, a second mount or a hard link (compared by inode number and birth time, because nullfs shows another device
-  number; by the last change where a file system has no birth time). Browsing and downloads use the same check. A hidden folder looks like one that is not there.
-- **Never replaced**: a name that is taken gets a number (the core).
-- **On the target's file system**: free space, and the half files (`.pulsar-*.part` in the target folder), so finishing is
-  a rename.
-- **A drive that goes**: `targets.json` in the transfers' folder keeps the target folder, its mount point and the file
-  system's size. The core goes on with a stored copy without asking for its folder, and the empty mount point is an
-  ordinary folder: so the engine compares before a copy goes on, four times a second and before each write, and pauses
-  it. "Continue" on either side goes on when the drive is back. The client's list says "paused" or "could not be
-  written"; the chat line names the drive.
-- **Given up while the drive is out** (cancelled, pairing removed, older than 14 days): `targets.json` keeps the entry, and
-  the half file is deleted when the drive is back and the host starts, a device connects or a copy begins.
-- Not covered: empty folders and empty files that come in within a quarter of a second after the drive went are made in the
-  empty mount point. The core asks the engine before it writes data, not before it makes a file or folder.
-- After every pause the last blocks (64 MB at most) are read back and the small files of the last 40 s sent again
-  (`journal::distrust`): what was written last may not have reached a drive that was pulled out, and the core trusts its
-  journal within one run of the app. Without this the file had a hole of zeros in the test.
-- `journal.rs` reads and appends to pulsar-core's transfer journal, and `copies.rs` uses `Config::before_write`, which the
-  core has for its tests. Replace both when the core offers these things itself. The engine tests fail when the format
-  changes.
+  number; by the last change where a file system has no birth time). Browsing, downloads, targets and updates use the same
+  check. A hidden folder looks like one that is not there.
+- **A folder that is there already**: whoever started the copy is asked "Update the folder / Make a new copy / Cancel".
+  Updating replaces files that differ, also newer ones, and deletes nothing. `Config::overwrite` = `Open::allows`: inside a
+  root or `received`, not hidden, no link on the way, also for paths that do not exist yet. Single files always get a
+  number. On the client side `overwrite` is not set: what a host sends by itself never changes a folder on this console.
+- **On the target's file system**: free space, and the half files (`.pulsar-*` in the target folder), so finishing is a
+  rename.
+- **A drive that goes**: `Target::note` keeps the target's mount point and the file system's size, as JSON. They are compared
+  when a copy goes on and before each file, folder, write and rename; the answer is never cached, so nothing lands in the
+  empty mount point. (Only what the private folders are is looked up at most four times a second.) An empty note is
+  `received`.
+- **Given up while the drive is out**: the core deletes the half file when the drive is back and the host starts, a device
+  connects or a copy begins (`transfer::sweep`). Not a half *small* file (up to 4 MiB, `.pulsar-*.tmp`): a core defect.
+- **After a restart** a download of a client goes on through `Config::restore`, which looks its path up again with all
+  checks (the source's key is that path).
 - Tests: `crates/testhost/tests/engines.rs`. They need the PS5 recordings in `crates/pulsar-rtp/tests/data` and PASS
   WITHOUT RUNNING when those are missing. `a_real_drive_is_pulled_out` and
   `a_copy_cancelled_without_its_drive_leaves_nothing_on_it` (engines), and `mounted_again` in `pulsar-host-engine`, mount
