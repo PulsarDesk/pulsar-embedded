@@ -1025,6 +1025,8 @@ impl HostManager {
 			st.failed = None;
 			st.id = None;
 			st.relay_ok = false;
+			// (Of the relay before, perhaps: this start hears for itself.)
+			st.relay_trouble = None;
 			st.session = None;
 		st.others.clear();
 			st.incoming.clear();
