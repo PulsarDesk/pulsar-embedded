@@ -2,8 +2,10 @@
 //! and the notifications: with the devices connected to this console's host, and with the hosts it streams from.
 //!
 //! What comes in is saved in the folder a client chose in the file manager, else in `received/` in the app's folder:
-//! folders with their structure, never over something that is there. What is needed to go on after a dropped connection, rest mode or a restart is in `transfers/`: apart for
-//! the host and the client, and by the other device's key, so no device sees or finishes another one's copy.
+//! folders with their structure. A folder that is there already is only changed when the user who started the copy says so
+//! ([`CopyAction::Update`]); everything else gets another name. What is needed to go on after a dropped connection, rest
+//! mode or a restart is in `transfers/`: apart for the host and the client, and by the other device's key, so no device
+//! sees or finishes another one's copy.
 //!
 //! There is no limit on size or number: people copy whole games to their own console.
 
@@ -13,9 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pulsar_client_engine::pulsar_core::transfer::{self, Config, Peer, Reason, State, Status, Transfers};
-use pulsar_host_engine::{copies::stored_folder, Place, Trouble};
-use pulsar_console_ui::{CopyAction, CopyReason, CopyState, FileCopy, Received};
+use pulsar_client_engine::pulsar_core::transfer::{self, Config, Existing, Peer, Reason, State, Status, Transfers};
+use pulsar_console_ui::{CopyAction, CopyQuestion, CopyReason, CopyState, FileCopy, Received};
 
 /// Copies shown. The ones under way come first; an old device sends a folder as thousands of single files.
 const SHOWN: usize = 64;
@@ -70,6 +71,13 @@ impl Entry {
 	fn over(&self) -> bool {
 		matches!(self.copy.state, CopyState::Done | CopyState::Failed(_))
 	}
+
+	/// It may leave the list when that is too long: it is over, or it could not even begin here (no folder yet), so there
+	/// is nothing of it. The other device knows it, and may offer any number of those.
+	fn spare(&self) -> bool {
+		let c = &self.copy;
+		self.over() || !c.outgoing && c.folder.is_empty() && matches!(c.state, CopyState::Paused(_))
+	}
 }
 
 #[derive(Default)]
@@ -80,8 +88,8 @@ struct All {
 	/// The same by who reports it.
 	keys: HashMap<(Side, String, String), u64>,
 	last: u64,
-	/// Entries that are over.
-	over: usize,
+	/// See [`Entry::spare`].
+	spare: usize,
 	/// What the screens show, made when they ask, and when that was.
 	shown: Option<(Instant, Arc<Vec<FileCopy>>)>,
 	received: HashMap<Side, Received>,
@@ -108,13 +116,9 @@ impl Copies {
 		for side in [Side::Client, Side::Host] {
 			let state = copies.state_dir(side);
 			transfer::sweep(&state, KEPT);
-			let folder = stored_folder(&state);
 			for s in transfer::stored(&state) {
-				let why = s.reason.map(reason).unwrap_or(if s.paused { CopyReason::User } else { CopyReason::Connection });
 				let peer = all.names.get(&s.peer).cloned().unwrap_or_default();
-				let folder = if s.outgoing { None } else { Some(folder(&s.peer, &s.id).unwrap_or_else(|| copies.received_dir())) };
-				let folder = shown(folder);
-				let copy = FileCopy { name: s.name, peer, folder, outgoing: s.outgoing, state: CopyState::Paused(why), ..FileCopy::default() };
+				let copy = FileCopy { peer, ..shown(&s.status()) };
 				all.add(side, &s.peer, &s.id, copy);
 			}
 		}
@@ -187,8 +191,8 @@ impl Copies {
 		all.shown = None;
 	}
 
-	/// How a copy is going, and into which folder. Called from its thread, a few times a second.
-	pub fn status(&self, side: Side, session: u64, s: Status, place: Place) -> Vec<News> {
+	/// How a copy is going. Called from its thread, a few times a second.
+	pub fn status(&self, side: Side, session: u64, s: Status) -> Vec<News> {
 		let mut all = self.all.lock().unwrap();
 		let all = &mut *all;
 		let at = (side, s.peer.clone(), s.id.clone());
@@ -202,53 +206,39 @@ impl Copies {
 		let live = all.sessions.get(&(side, session));
 		// (It is only looked into what a device can do when something is to be sent to it.)
 		let single = !s.outgoing && live.is_some_and(|l| l.transfers.peer() != Peer::New);
-		let copy = FileCopy {
+		let mut copy = FileCopy {
 			key: known.unwrap_or_default(),
-			name: s.name.clone(),
 			peer: live.map(|l| l.name.clone()).or_else(|| all.names.get(&s.peer).cloned()).unwrap_or_default(),
-			folder: shown(place.folder),
-			outgoing: s.outgoing,
 			hosting: side == Side::Host,
-			state: match (state(s.state), place.trouble) {
-				(CopyState::Paused(_), Some(t)) => CopyState::Paused(trouble(t)),
-				(CopyState::Failed(_), Some(t)) => CopyState::Failed(trouble(t)),
-				(state, _) => state,
-			},
-			files: s.files,
-			bytes: s.bytes,
-			files_total: s.files_total,
-			bytes_total: s.bytes_total,
-			bytes_per_s: s.bytes_per_s,
-			left_out: s.problem_count + s.links,
-			can_pause: false,
+			..shown(&s)
 		};
+		// (One that is refused when it goes on does not say again where it was.)
+		if let (true, Some(e)) = (copy.folder.is_empty(), known.and_then(|k| all.entries.get(&k))) {
+			copy.folder.clone_from(&e.copy.folder);
+		}
 		all.shown = None;
 		let (key, before) = match known {
-			Some(key) => (key, all.entries.get(&key).map(|e| e.copy.state)),
+			Some(key) => (key, all.entries.get(&key).map(|e| (e.copy.state, e.copy.question.is_some()))),
 			None => {
 				let key = all.add(side, &s.peer, &s.id, copy.clone());
 				self.save_names(all);
 				(key, None)
 			}
 		};
-		let was_over = all.entries.get(&key).is_some_and(Entry::over);
+		let was_spare = all.entries.get(&key).is_some_and(Entry::spare);
 		let mut news = Vec::new();
 		let now = copy.state;
 		if let Some(e) = all.entries.get_mut(&key) {
 			e.copy = FileCopy { key, ..copy.clone() };
 			e.session = Some(session);
-			all.over = all.over + e.over() as usize - was_over as usize;
+			all.spare = all.spare + e.spare() as usize - was_spare as usize;
 		}
-		// Its user reads why in the chat, each time it is tried: the transfer itself has only a general reason.
-		if let (Some(t), CopyState::Paused(_) | CopyState::Failed(_)) = (place.trouble, now) {
-			news.push(News::Tell(cannot_save(t, matches!(now, CopyState::Paused(_)))));
-		}
-		if before == Some(now) {
+		if before == Some((now, copy.question.is_some())) {
 			return news;
 		}
 		// (Single files are logged when they are over: there may be thousands.)
 		if !single || !matches!(now, CopyState::Waiting | CopyState::Running) {
-			log!("files: {:?} {} {}: {now:?}, {} bytes, {} left out", side, if s.outgoing { "to" } else { "from" }, copy.name, s.bytes, copy.left_out);
+			log!("files: {:?} {} {}: {now:?}{}, {} bytes, {} left out", side, if s.outgoing { "to" } else { "from" }, copy.name, if copy.question.is_some() { " for an answer" } else { "" }, s.bytes, copy.left_out);
 			for p in s.problems.iter().filter(|_| matches!(now, CopyState::Done)) {
 				log!("files: left out: {p:?}");
 			}
@@ -276,7 +266,7 @@ impl Copies {
 					news.push(News::Copy(copy));
 				}
 			}
-		} else if !(before.is_some_and(|b| b != CopyState::Waiting) && now == CopyState::Running) {
+		} else if !(before.is_some_and(|b| b.0 != CopyState::Waiting) && now == CopyState::Running) {
 			// (Going on after a pause is no news.)
 			news.push(News::Copy(copy));
 		}
@@ -329,13 +319,27 @@ impl Copies {
 			(CopyAction::Cancel, Some(s)) => {
 				s.transfers.cancel(&e.id);
 				// One left from before may not be known to the session, which then says nothing about it.
-				if matches!(e.copy.state, CopyState::Paused(_)) {
+				if matches!(e.copy.state, CopyState::Paused(_)) || e.copy.question.is_some() {
 					all.remove(key);
 				}
 			}
 			(CopyAction::Cancel, None) => {
 				transfer::discard(&self.state_dir(e.side), &e.peer, &e.id);
 				all.remove(key);
+			}
+			(CopyAction::Update | CopyAction::NewCopy, session) => {
+				let existing = if what == CopyAction::Update { Existing::Update } else { Existing::NewCopy };
+				match session {
+					// (It says how it goes on.)
+					Some(s) => drop(s.transfers.answer(&e.id, existing)),
+					// It goes on that way when the devices are connected again.
+					None if transfer::answer(&self.state_dir(e.side), &e.id, existing) => {
+						if let Some(e) = all.entries.get_mut(&key) {
+							(e.copy.question, e.copy.state) = (None, CopyState::Paused(CopyReason::Connection));
+						}
+					}
+					None => {}
+				}
 			}
 			(CopyAction::Remove, _) if e.over() => all.remove(key),
 			_ => {}
@@ -370,14 +374,12 @@ impl Copies {
 		// Whether this console may copy is the host's to say; what the host sends is taken, as ever.
 		let mut config = Config::new(self.state_dir(Side::Client));
 		let received = self.received_dir();
-		config.accept = Arc::new(move |_| Ok(received.clone()));
+		config.accept = Arc::new(move |offer| Ok(offer.target_or(&received)));
+		// (What the host sends by itself never changes a folder that is here: no `overwrite`.)
+		config.existing = Existing::Ask;
 		config.file_mode = Some(FILE_MODE);
 		let copies = self.clone();
-		let into = self.received_dir();
-		config.on_status = Arc::new(move |s| {
-			let folder = (!s.outgoing).then(|| into.clone());
-			copies.status(Side::Client, session, s, Place { folder, trouble: None }).into_iter().for_each(&news)
-		});
+		config.on_status = Arc::new(move |s| copies.status(Side::Client, session, s).into_iter().for_each(&news));
 		let copies = self.clone();
 		let on_session = Arc::new(move |s| match s {
 			Some((peer, transfers)) => copies.started(Side::Client, session, peer, name.clone(), transfers),
@@ -394,23 +396,23 @@ impl All {
 		self.keys.insert((side, peer.to_string(), id.to_string()), key);
 		let copy = FileCopy { key, hosting: side == Side::Host, ..copy };
 		let entry = Entry { side, id: id.to_string(), peer: peer.to_string(), session: None, copy };
-		self.over += entry.over() as usize;
+		self.spare += entry.spare() as usize;
 		self.entries.insert(key, entry);
 		key
 	}
 
 	fn remove(&mut self, key: u64) {
 		if let Some(e) = self.entries.remove(&key) {
-			self.over -= e.over() as usize;
+			self.spare -= e.spare() as usize;
 			self.keys.remove(&(e.side, e.peer, e.id));
 		}
 		self.shown = None;
 	}
 
-	/// The oldest ones that are over go when there are too many.
+	/// The oldest ones of which nothing is kept go when there are too many.
 	fn trim(&mut self) {
-		while self.over > SHOWN {
-			let Some(key) = self.entries.iter().find(|(_, e)| e.over()).map(|(k, _)| *k) else { return };
+		while self.spare > SHOWN {
+			let Some(key) = self.entries.iter().find(|(_, e)| e.spare()).map(|(k, _)| *k) else { return };
 			self.remove(key);
 		}
 	}
@@ -446,30 +448,30 @@ fn reason(r: Reason) -> CopyReason {
 		Reason::Corrupt => CopyReason::Damaged,
 		Reason::Incomplete => CopyReason::Lost,
 		Reason::PeerTooOld => CopyReason::PeerTooOld,
+		Reason::ReadOnly => CopyReason::ReadOnly,
+		Reason::NoFolder => CopyReason::NoFolder,
+		Reason::NoDrive => CopyReason::NoDrive,
+		Reason::RelayLimit => CopyReason::RelayLimit,
+		Reason::SourceLost => CopyReason::SourceLost,
 		Reason::Protocol | Reason::Changed | Reason::BadName | Reason::Other => CopyReason::Other,
 	}
 }
 
-fn shown(folder: Option<PathBuf>) -> String {
-	folder.map(|f| f.display().to_string()).unwrap_or_default()
-}
-
-fn trouble(t: Trouble) -> CopyReason {
-	match t {
-		Trouble::ReadOnly => CopyReason::ReadOnly,
-		Trouble::NoFolder => CopyReason::NoFolder,
-		Trouble::NoDrive => CopyReason::NoDrive,
-	}
-}
-
-/// For the user whose copy does not go into the folder they chose (English, as below).
-fn cannot_save(t: Trouble, paused: bool) -> &'static str {
-	match (t, paused) {
-		(Trouble::ReadOnly, _) => "Not copied: nothing can be saved in this folder of the PS5. Choose another one.",
-		(Trouble::NoFolder, false) => "Not copied: the PS5 has no such folder. Choose another one.",
-		(Trouble::NoFolder, true) => "The copy stopped: its folder on the PS5 is gone. Put it back, then continue.",
-		(Trouble::NoDrive, false) => "Not copied: that drive is not connected to the PS5.",
-		(Trouble::NoDrive, true) => "The copy stopped: the drive is not connected to the PS5. Connect it again, then continue.",
+/// What the screens show of it. Whose it is, and what can be done about it, is not in there.
+fn shown(s: &Status) -> FileCopy {
+	FileCopy {
+		name: s.name.clone(),
+		outgoing: s.outgoing,
+		folder: s.folder.as_ref().filter(|_| !s.outgoing).map(|f| f.display().to_string()).unwrap_or_default(),
+		state: state(s.state),
+		question: s.question.as_ref().map(|q| CopyQuestion { folders: q.folders.clone(), answer_here: q.answer_here }),
+		files: s.files,
+		bytes: s.bytes,
+		files_total: s.files_total,
+		bytes_total: s.bytes_total,
+		bytes_per_s: s.bytes_per_s,
+		left_out: s.problem_count + s.links,
+		..FileCopy::default()
 	}
 }
 
@@ -508,12 +510,8 @@ mod tests {
 			files_total: Some(5),
 			bytes_total: Some(20),
 			bytes_per_s: 0,
-			current: String::new(),
-			problems: Vec::new(),
-			problem_count: 0,
-			links: 0,
-			saved_as: None,
 			confirmed: true,
+			..Status::default()
 		}
 	}
 
@@ -523,7 +521,7 @@ mod tests {
 		let copies = Copies::new(&dir);
 		let mut news = Vec::new();
 		for state in [State::Waiting, State::Running, State::Running, State::Paused(Reason::Disconnected), State::Running, State::Done] {
-			news.extend(copies.status(Side::Host, 1, status("a", state), Place::default()));
+			news.extend(copies.status(Side::Host, 1, status("a", state)));
 			assert_eq!(copies.list().len(), 1);
 		}
 		let states: Vec<CopyState> = news.iter().map(|n| if let News::Copy(c) = n { c.state } else { panic!("{n:?}") }).collect();
@@ -540,9 +538,9 @@ mod tests {
 	fn the_list_is_bounded_and_never_drops_one_under_way() {
 		let dir = dir("bounded");
 		let copies = Copies::new(&dir);
-		copies.status(Side::Host, 1, status("first", State::Running), Place::default());
+		copies.status(Side::Host, 1, status("first", State::Running));
 		for i in 0..1000 {
-			copies.status(Side::Host, 1, status(&i.to_string(), State::Failed(Reason::DiskError)), Place::default());
+			copies.status(Side::Host, 1, status(&i.to_string(), State::Failed(Reason::DiskError)));
 		}
 		let list = copies.list();
 		assert_eq!(list.len(), SHOWN);
@@ -556,9 +554,9 @@ mod tests {
 	fn the_two_sides_and_other_devices_do_not_mix() {
 		let dir = dir("sides");
 		let copies = Copies::new(&dir);
-		copies.status(Side::Host, 1, status("a", State::Running), Place::default());
-		copies.status(Side::Client, 1, status("a", State::Running), Place::default());
-		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..status("a", State::Running) }, Place::default());
+		copies.status(Side::Host, 1, status("a", State::Running));
+		copies.status(Side::Client, 1, status("a", State::Running));
+		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..status("a", State::Running) });
 		assert_eq!(copies.list().len(), 3);
 		assert_ne!(copies.state_dir(Side::Host), copies.state_dir(Side::Client));
 		let _ = std::fs::remove_dir_all(&dir);
@@ -568,17 +566,99 @@ mod tests {
 	fn a_copy_shows_its_folder_and_what_is_wrong_with_it() {
 		let dir = dir("place");
 		let copies = Copies::new(&dir);
-		let usb = |trouble| Place { folder: Some("/mnt/usb0/games".into()), trouble };
-		copies.status(Side::Host, 1, status("a", State::Running), usb(None));
+		let usb = |state| Status { folder: Some("/mnt/usb0/games".into()), ..status("a", state) };
+		copies.status(Side::Host, 1, usb(State::Running));
 		assert_eq!(copies.list()[0].folder, "/mnt/usb0/games");
-		// The core's reason is a general one; the user of the other device reads this one in the chat, each time.
-		for _ in 0..2 {
-			let news = copies.status(Side::Host, 1, status("a", State::Paused(Reason::DiskError)), usb(Some(Trouble::NoDrive)));
-			assert!(matches!(news[0], News::Tell(t) if t.contains("drive is not connected")), "{news:?}");
-			assert_eq!(copies.list()[0].state, CopyState::Paused(CopyReason::NoDrive));
-		}
-		let news = copies.status(Side::Host, 1, status("b", State::Failed(Reason::Refused)), usb(Some(Trouble::ReadOnly)));
-		assert!(matches!(&news[..], [News::Tell(_), News::Copy(c)] if c.state == CopyState::Failed(CopyReason::ReadOnly)), "{news:?}");
+		// Refused before it went on again: the status has no folder then.
+		copies.status(Side::Host, 1, status("a", State::Paused(Reason::NoDrive)));
+		assert_eq!((copies.list()[0].state, &copies.list()[0].folder[..]), (CopyState::Paused(CopyReason::NoDrive), "/mnt/usb0/games"));
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A client may offer any number of copies into folders that are not there: they do not pile up.
+	#[test]
+	fn copies_that_could_not_begin_do_not_fill_the_list() {
+		let dir = dir("spare");
+		let copies = Copies::new(&dir);
+		copies.status(Side::Host, 1, Status { folder: Some("/data".into()), ..status("half", State::Paused(Reason::NoDrive)) });
+		for i in 0..1000 {
+			copies.status(Side::Host, 1, status(&i.to_string(), State::Paused(Reason::NoFolder)));
+		}
+		assert_eq!(copies.all.lock().unwrap().entries.len(), SHOWN + 1);
+		assert!(copies.all.lock().unwrap().entries.values().any(|e| e.id == "half"), "that one can go on");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	fn asked(id: &str, here: bool) -> Status {
+		// (`Question` is not for others to make.)
+		let dir = dir(&format!("job-{id}"));
+		store_question(&dir, id);
+		let mut s = transfer::stored(&dir)[0].status();
+		s.question.as_mut().unwrap().answer_here = here;
+		let _ = std::fs::remove_dir_all(&dir);
+		s
+	}
+
+	/// A send that waits for an answer, as the core stores it.
+	fn store_question(state_dir: &Path, id: &str) {
+		let job = serde_json::json!({
+			"id": id, "at": 1, "peer": "ab".repeat(32), "name": "Game", "asked": ["Game"], "existing": "ask",
+			"what": { "send": { "sources": [{ "path": "/data/Game" }], "dest": "" } },
+		});
+		std::fs::create_dir_all(state_dir).unwrap();
+		std::fs::write(state_dir.join(format!("job-{id}.json")), job.to_string()).unwrap();
+	}
+
+	#[test]
+	fn a_question_is_told_once_and_shown_until_it_is_answered() {
+		let dir = dir("question");
+		let copies = Copies::new(&dir);
+		let id = "0123456789abcdef0123456789abcdef";
+		assert_eq!(copies.status(Side::Client, 1, Status { question: None, ..asked(id, true) }).len(), 1, "it waits");
+		for here in [true, false] {
+			let news = copies.status(Side::Client, 1, asked(id, here));
+			assert_eq!(news.len(), here as usize, "{news:?}");
+			let question = copies.list()[0].question.clone().unwrap();
+			assert_eq!((question.folders, question.answer_here), (vec!["Game".to_string()], here));
+		}
+		copies.status(Side::Client, 1, status_of(id, State::Running));
+		assert_eq!(copies.list()[0].question, None);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	fn status_of(id: &str, state: State) -> Status {
+		Status { outgoing: true, ..status(id, state) }
+	}
+
+	/// Asked before the console was turned off: the question is there again, and can be answered without the other device.
+	#[test]
+	fn a_question_from_before_can_be_answered_without_a_connection() {
+		let ids = ["00000000000000000000000000000001", "00000000000000000000000000000002", "00000000000000000000000000000003"];
+		for side in [Side::Client, Side::Host] {
+			let dir = dir(&format!("before-{side:?}"));
+			let state = dir.join("transfers").join(if side == Side::Client { "client" } else { "host" });
+			ids.iter().for_each(|id| store_question(&state, id));
+			let copies = Copies::new(&dir);
+			let key = |id: &str| copies.all.lock().unwrap().keys[&(side, "ab".repeat(32), id.to_string())];
+			assert!(copies.list().iter().all(|c| c.state == CopyState::Waiting && c.question.as_ref().is_some_and(|q| q.answer_here)));
+			for (id, what) in ids.into_iter().zip([CopyAction::Update, CopyAction::NewCopy, CopyAction::Cancel]) {
+				copies.act(key(id), what);
+				assert_eq!(transfer::question(&state, id), None);
+			}
+			let list = copies.list();
+			assert_eq!(list.len(), 2, "one was cancelled");
+			assert!(list.iter().all(|c| c.question.is_none() && c.state == CopyState::Paused(CopyReason::Connection)), "{list:?}");
+			let chosen = |id: &str| serde_json::from_slice::<serde_json::Value>(&std::fs::read(state.join(format!("job-{id}.json"))).unwrap()).unwrap()["existing"].clone();
+			assert_eq!((chosen(ids[0]), chosen(ids[1])), ("update".into(), "new_copy".into()));
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+	}
+
+	/// Every reason of the core has a text of its own here, but for those that say nothing to a user.
+	#[test]
+	fn the_cores_reasons_are_told_apart() {
+		for r in [Reason::ReadOnly, Reason::NoFolder, Reason::NoDrive, Reason::RelayLimit, Reason::SourceLost, Reason::NoSpace, Reason::NoControl] {
+			assert_ne!(reason(r), CopyReason::Other, "{r:?}");
+		}
 	}
 }

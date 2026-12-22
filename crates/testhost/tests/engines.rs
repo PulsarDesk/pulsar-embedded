@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pulsar_client_engine::pulsar_core::service::media;
-use pulsar_client_engine::pulsar_core::{self, transfer::{self, Reason, Source, State, Status, Transfers}};
+use pulsar_client_engine::pulsar_core::{self, transfer::{self, Existing, Reason, Source, State, Status, Transfers}};
 use pulsar_client_engine::pulsar_core::service::InputEvent;
 use pulsar_client_engine::pulsar_core::{Config, NetworkMode};
 use pulsar_client_engine::{
 	button, AudioFrame, AudioQuality, Client, ClientConfig, ClientError, ClientEvent, ConnectParams, EndReason, GamepadKind,
 	GamepadState, MediaSink, Target, VideoFrame,
 };
-use pulsar_host_engine::{AudioSource, Backends, BusyPolicy, Codec, DropFilter, Feedback, Host, HostConfig, HostEvent, HostExtras, Place, Trouble};
+use pulsar_host_engine::{AudioSource, Backends, BusyPolicy, Codec, DropFilter, Feedback, Host, HostConfig, HostEvent, HostExtras};
 use pulsar_rtp::annexb::{self, ParamSets};
 use testhost::{FileVideoSource, LogInput, SilentAudio, SourceLog, OPUS_SILENCE_10MS_STEREO};
 
@@ -89,7 +89,6 @@ struct RigOptions {
 struct HostCopies {
 	transfers: Arc<Mutex<HashMap<u64, Transfers>>>,
 	status: Arc<Mutex<Vec<Status>>>,
-	places: Arc<Mutex<Vec<(String, Place)>>>,
 	/// Every folder is on another file system while this is set.
 	unplugged: Arc<AtomicBool>,
 	drives: Vec<PathBuf>,
@@ -97,7 +96,7 @@ struct HostCopies {
 
 impl HostCopies {
 	fn extras(&self, dir: &Path) -> pulsar_host_engine::Copies {
-		let (transfers, status, places, unplugged) = (self.transfers.clone(), self.status.clone(), self.places.clone(), self.unplugged.clone());
+		let (transfers, status, unplugged) = (self.transfers.clone(), self.status.clone(), self.unplugged.clone());
 		pulsar_host_engine::Copies {
 			state_dir: dir.join("host-transfers"),
 			received: dir.join("received"),
@@ -105,16 +104,8 @@ impl HostCopies {
 			on_start: Arc::new(move |s, _, t| drop(transfers.lock().unwrap().insert(s, t))),
 			drives: self.drives.clone(),
 			volume: Arc::new(move |p| if unplugged.load(Ordering::SeqCst) { None } else { pulsar_host_engine::volume_of(p) }),
-			on_status: Arc::new(move |_, s, p| {
-				places.lock().unwrap().push((s.id.clone(), p));
-				status.lock().unwrap().push(s);
-			}),
+			on_status: Arc::new(move |_, s| status.lock().unwrap().push(s)),
 		}
-	}
-
-	/// Where the copy goes, as last told.
-	fn place(&self, id: &str) -> Place {
-		self.places.lock().unwrap().iter().rev().find(|(i, _)| i == id).map(|(_, p)| p.clone()).unwrap_or_default()
 	}
 
 	fn has(&self, f: impl Fn(&Status) -> bool) -> bool {
@@ -133,7 +124,8 @@ impl ClientCopies {
 	fn params(&self, dir: &Path) -> pulsar_client_engine::Copies {
 		let (transfers, status, into) = (self.transfers.clone(), self.status.clone(), dir.join("client-received"));
 		let mut config = pulsar_core::transfer::Config::new(dir.join("client-transfers"));
-		config.accept = Arc::new(move |_| Ok(into.clone()));
+		config.accept = Arc::new(move |offer| Ok(offer.target_or(&into)));
+		config.existing = Existing::Ask;
 		config.on_status = Arc::new(move |s| status.lock().unwrap().push(s));
 		pulsar_client_engine::Copies { config, on_session: Arc::new(move |s| *transfers.lock().unwrap() = s.map(|s| s.1)) }
 	}
@@ -1213,15 +1205,15 @@ async fn copies_keep_to_the_shared_folders() {
 	std::fs::write(shared.join("other/one.txt"), b"before").unwrap();
 	for dest in ["d/other", "../..", "/tmp", "d/Game/secret", "d/none", ""] {
 		let id = t.send(vec![Source::path(&one)], dest);
-		until(dest, Duration::from_secs(20), || over(&id).is_some()).await;
-		let place = host.place(&id);
 		let (state, folder) = match dest {
 			"d/other" => (State::Done, Some(shared.join("other"))),
 			"" => (State::Done, Some(rig.dir.join("received"))),
-			_ => (State::Failed(Reason::Refused), None),
+			// (A hidden one looks like one that is not there.)
+			_ => (State::Paused(Reason::NoFolder), None),
 		};
-		assert_eq!((over(&id).unwrap().state, place.trouble), (state, folder.is_none().then_some(Trouble::NoFolder)), "{dest}");
-		assert!(folder.is_none() || folder.as_ref().and_then(|f| f.canonicalize().ok()) == place.folder.and_then(|f| f.canonicalize().ok()), "{dest}");
+		until(dest, Duration::from_secs(20), || [&copies.status, &host.status].iter().all(|l| l.lock().unwrap().iter().any(|s| s.id == id && s.state == state))).await;
+		let at = host.status.lock().unwrap().iter().rev().find(|s| s.id == id).and_then(|s| s.folder.clone());
+		assert_eq!(folder.and_then(|f| f.canonicalize().ok()), at.and_then(|f| f.canonicalize().ok()), "{dest}");
 	}
 	assert_eq!(tree(&rig.dir.join("received")).len(), 1);
 	let other = tree(&shared.join("other"));
@@ -1242,9 +1234,9 @@ async fn copies_keep_to_the_shared_folders() {
 	let _ = std::fs::remove_dir_all(&shared);
 }
 
-/// Everything at the top of a copy is known when it is done (the PS5 makes it startable), and nothing else is.
+/// Everything a copy saved can be started, and what was there before is as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_top_items_of_a_copy_are_known() {
+async fn what_a_copy_saved_can_be_started() {
 	let host = HostCopies::default();
 	let mut o = RigOptions::new(Codec::H264);
 	let shared = scratch();
@@ -1267,11 +1259,94 @@ async fn the_top_items_of_a_copy_are_known() {
 	copies.get().send(sources, "d");
 	until("the copy", Duration::from_secs(60), || host.has(|s| s.state == State::Done)).await;
 	let done = host.status.lock().unwrap().last().cloned().unwrap();
-	let mut top = pulsar_host_engine::journal::top_items(&rig.dir.join("host-transfers"), &done);
+	let mut top = done.saved;
 	top.sort();
 	let mut want = ["Game", "a (1).elf", "b.elf", "\u{443}.elf"].map(|n| shared.canonicalize().unwrap().join(n)).to_vec();
 	want.sort();
 	assert_eq!(top, want);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		let mode = |f: &str| std::fs::metadata(shared.join(f)).unwrap().permissions().mode() & 0o777;
+		for f in ["a (1).elf", "b.elf", "\u{443}.elf", "Game/big.pak", "Game/data/sub/7.bin"] {
+			assert_eq!(mode(f), 0o755, "{f}");
+		}
+		assert_ne!(mode("a.elf"), 0o755);
+	}
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// A folder that is there: nothing happens until its user says so; an update replaces what differs and deletes nothing,
+/// and what is private stays as it is, whatever the client calls it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_existing_folder_is_updated_when_its_user_says_so() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec!["secret".into()]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let there = shared.join("Game");
+	std::fs::create_dir_all(there.join("secret")).unwrap();
+	for (f, text) in [("save", "this one is newer"), ("same", "same"), ("mine", "only here"), ("secret/key", "key")] {
+		std::fs::write(there.join(f), text).unwrap();
+	}
+	let from = rig.dir.join("from/Game");
+	for d in ["SECRET", "new"] {
+		std::fs::create_dir_all(from.join(d)).unwrap();
+	}
+	std::fs::create_dir_all(from.join("secret")).unwrap();
+	for (f, text) in [("save", "from there"), ("same", "same"), ("new/file", "new"), ("secret/key", "stolen"), ("secret/more", "planted"), ("SECRET/more", "planted")] {
+		std::fs::write(from.join(f), text).unwrap();
+	}
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let before = tree(&shared);
+	let send = || copies.get().send(vec![Source::path(&from)], "d");
+	let asked = |list: &Mutex<Vec<Status>>, id: &str, here: bool| {
+		list.lock().unwrap().iter().any(|s| s.id == id && s.question.as_ref().is_some_and(|q| q.answer_here == here && q.folders == ["Game"]))
+	};
+	let done = |id: &str| host.has(|s| s.id == id && s.state == State::Done) && copies.has(|s| s.id == id && s.state == State::Done);
+
+	let id = send();
+	until("the question, on both sides", Duration::from_secs(20), || asked(&copies.status, &id, true) && asked(&host.status, &id, false)).await;
+	assert!(tree(&shared) == before, "nothing was written");
+	copies.get().cancel(&id);
+	until("cancelled", Duration::from_secs(10), || copies.has(|s| s.id == id && s.state == State::Failed(Reason::Cancelled))).await;
+	assert!(tree(&shared) == before);
+
+	let id = send();
+	until("the question", Duration::from_secs(20), || asked(&copies.status, &id, true)).await;
+	assert!(copies.get().answer(&id, Existing::NewCopy));
+	until("the new copy", Duration::from_secs(20), || done(&id)).await;
+	assert!(tree(&there) == before.iter().filter_map(|(p, d)| Some((p.strip_prefix("Game").ok()?.to_path_buf(), d.clone()))).filter(|(p, _)| p != Path::new("")).collect());
+	assert_eq!(std::fs::read(shared.join("Game (1)/save")).unwrap(), b"from there");
+
+	let id = send();
+	until("the question", Duration::from_secs(20), || asked(&copies.status, &id, true)).await;
+	assert!(copies.get().answer(&id, Existing::Update));
+	until("the update", Duration::from_secs(20), || done(&id)).await;
+	let now = |f: &str| std::fs::read_to_string(there.join(f)).ok();
+	for (f, text) in [("save", "from there"), ("same", "same"), ("mine", "only here"), ("new/file", "new"), ("secret/key", "key")] {
+		assert_eq!(now(f).as_deref(), Some(text), "{f}");
+	}
+	assert_eq!((now("secret/more"), now("SECRET/more")), (None, None), "nothing gets into the private folder");
+	assert!(host.has(|s| s.id == id && s.state == State::Done && s.problem_count > 0));
+
+	// The private folder itself: no question that would tell of it, and no way in.
+	let secret = rig.dir.join("from/secret");
+	std::fs::create_dir_all(&secret).unwrap();
+	std::fs::write(secret.join("key"), b"stolen").unwrap();
+	std::fs::create_dir_all(shared.join("secret")).unwrap();
+	std::fs::write(shared.join("secret/key"), b"key").unwrap();
+	let id = copies.get().send(vec![Source::path(&secret)], "d");
+	until("beside it", Duration::from_secs(20), || done(&id)).await;
+	assert!(!asked(&copies.status, &id, true));
+	assert_eq!(std::fs::read(shared.join("secret/key")).unwrap(), b"key");
 	client.disconnect().await;
 	rig.host.stop().await;
 	let _ = std::fs::remove_dir_all(&shared);
@@ -1334,8 +1409,9 @@ async fn a_copy_waits_for_its_drive() {
 
 	host.unplugged.store(true, Ordering::SeqCst);
 	until("it stops", Duration::from_secs(5), || host.has(stands)).await;
-	assert_eq!(host.place(&id), Place { folder: Some(shared.canonicalize().unwrap()), trouble: Some(Trouble::NoDrive) });
-	until("its user hears it", Duration::from_secs(5), || copies.has(stands)).await;
+	let last = host.status.lock().unwrap().last().cloned().unwrap();
+	assert_eq!((last.folder, last.state), (Some(shared.canonicalize().unwrap()), State::Paused(Reason::NoDrive)));
+	until("its user hears why", Duration::from_secs(5), || copies.has(|s| s.state == State::Paused(Reason::NoDrive))).await;
 	// The last megabytes never reached the drive, though the journal has them.
 	let part = std::fs::read_dir(&shared).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "part")).expect("a half file next to its target");
 	let len = std::fs::metadata(&part).unwrap().len();
@@ -1349,7 +1425,7 @@ async fn a_copy_waits_for_its_drive() {
 		copies.get().resume(&id);
 		until("it stands again", Duration::from_secs(10), || host.has(stands) && copies.has(stands)).await;
 		assert!(!host.has(|s| s.state == State::Running));
-		assert_eq!(host.place(&id).trouble, Some(Trouble::NoDrive));
+		assert!(host.has(|s| s.state == State::Paused(Reason::NoDrive)));
 		assert_eq!(std::fs::metadata(&part).unwrap().len(), len - (10 << 20));
 	}
 	// The app restarts: the target is still known.
@@ -1357,8 +1433,8 @@ async fn a_copy_waits_for_its_drive() {
 	host.transfers.lock().unwrap().clear();
 	rig = restart(rig, options()).await;
 	let state = rig.dir.join("host-transfers");
-	let peer = transfer::stored(&state)[0].peer.clone();
-	assert_eq!(pulsar_host_engine::copies::stored_folder(&state)(&peer, &id), Some(shared.canonicalize().unwrap()));
+	let kept = transfer::stored(&state).remove(0);
+	assert_eq!((kept.reason, kept.target.map(|t| t.folder)), (Some(Reason::NoDrive), Some(shared.canonicalize().unwrap())));
 	let copies = ClientCopies::default();
 	let (c, p) = connect(&rig, &copies);
 	let client = Client::connect(&c, p, Box::new(Rec::default())).await.unwrap();
@@ -1373,7 +1449,7 @@ async fn a_copy_waits_for_its_drive() {
 	assert!(tree(&from) == tree(&shared.join("Game")), "whole, without a hole where the lost part was");
 	assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1, "one folder, no rest");
 	assert!(tree(&rig.dir.join("received")).is_empty());
-	assert_eq!(pulsar_host_engine::copies::stored_folder(&state)(&peer, &id), None, "forgotten when it is over");
+	assert!(transfer::stored(&state).is_empty(), "forgotten when it is over");
 	client.disconnect().await;
 	rig.host.stop().await;
 	let _ = std::fs::remove_dir_all(&shared);
@@ -1412,9 +1488,8 @@ async fn a_real_drive_is_pulled_out() {
 	until("some of it", Duration::from_secs(60), || host.status.lock().unwrap().last().is_some_and(|s| s.bytes > 20 << 20)).await;
 	run("umount", &["-l", &u]);
 	until("it stops", Duration::from_secs(5), || host.has(|s| matches!(s.state, State::Paused(_)))).await;
-	assert_eq!(host.place(&id).trouble, Some(Trouble::NoDrive));
-	let beside = || tree(&usb).values().filter(|f| f.as_ref().is_some_and(|f| !f.is_empty())).count();
-	assert_eq!(beside(), 0, "nothing beside the drive");
+	assert!(host.has(|s| s.id == id && s.state == State::Paused(Reason::NoDrive)));
+	assert!(tree(&usb).is_empty(), "nothing beside the drive, not even an empty file");
 	// (While it still runs over there, "continue" does nothing.)
 	until("its user hears it", Duration::from_secs(5), || copies.has(|s| matches!(s.state, State::Paused(_)))).await;
 	host.status.lock().unwrap().clear();
@@ -1425,8 +1500,8 @@ async fn a_real_drive_is_pulled_out() {
 	assert!(tree(&usb).is_empty(), "{:?}", tree(&usb).keys().collect::<Vec<_>>());
 	// Another one is refused at once.
 	let other = copies.get().send(vec![Source::path(from.join("0.bin"))], "mnt/usb0");
-	until("refused", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Failed(Reason::Refused))).await;
-	assert_eq!(host.place(&other).trouble, Some(Trouble::NoDrive));
+	until("refused", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Paused(Reason::NoDrive))).await;
+	copies.get().cancel(&other);
 
 	run("mount", &["--bind", &d, &u]);
 	host.status.lock().unwrap().clear();
@@ -1434,9 +1509,8 @@ async fn a_real_drive_is_pulled_out() {
 	until("the rest", Duration::from_secs(120), || host.has(|s| s.state == State::Done)).await;
 	assert!(tree(&from) == tree(&usb.join("Game")));
 	run("mount", &["-o", "remount,bind,ro", &u]);
-	let other = copies.get().send(vec![Source::path(from.join("0.bin"))], "mnt/usb0");
-	until("read-only", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Failed(Reason::Refused))).await;
-	assert_eq!(host.place(&other).trouble, Some(Trouble::ReadOnly));
+	let other = copies.get().send(vec![Source::path(from.join("1.bin"))], "mnt/usb0");
+	until("read-only", Duration::from_secs(10), || copies.has(|s| s.id == other && s.state == State::Paused(Reason::ReadOnly))).await;
 	client.disconnect().await;
 	rig.host.stop().await;
 	run("umount", &["-l", &u]);

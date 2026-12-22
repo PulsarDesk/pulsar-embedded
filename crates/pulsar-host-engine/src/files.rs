@@ -107,18 +107,17 @@ impl FsRoots {
 		(real.starts_with(&root) && !self.denied(&root).hides(&root, &real)).then_some(real)
 	}
 
-	/// The path `rel` stands for, whether it is there or not. For messages only.
+	/// The path `rel` stands for, whether it is there or not. Unchecked: never read or write there.
 	pub(crate) fn lexical(&self, rel: &str) -> Option<PathBuf> {
 		let (root, rest) = self.root(rel)?;
 		Some(if rest.as_os_str().is_empty() { root } else { root.join(rest) })
 	}
 
-	/// Is this real path (as [`FsRoots::resolve`] gave it once) still itself and open to clients?
-	pub(crate) fn allows(&self, real: &Path) -> bool {
-		std::fs::canonicalize(real).is_ok_and(|r| r == real)
-			&& self.0.iter().filter_map(|(_, root)| std::fs::canonicalize(root).ok()).any(|root| {
-				real.starts_with(&root) && !self.denied(&root).hides(&root, real)
-			})
+	/// The roots as they are now, and what is hidden in them: for many questions in a row. `more`: a folder that is
+	/// shared besides them.
+	pub(crate) fn open(&self, more: Option<&Path>) -> Open {
+		let given = self.0.iter().map(|(_, root)| root.as_path()).chain(more);
+		Open(given.filter_map(|g| std::fs::canonicalize(g).ok().map(|real| (g.to_path_buf(), self.denied(&real), real))).collect())
 	}
 
 	/// What a client gets that asks for `rel`: the file, or the folder without the paths it may not see.
@@ -126,7 +125,8 @@ impl FsRoots {
 		let real = self.resolve(rel)?;
 		// Looked up once: a folder may hold tens of thousands of files. (Links below it are never followed.)
 		let denied = self.denied(&std::fs::canonicalize(self.root(rel)?.0).ok()?);
-		Some(Source::path(&real).filter(move |p| !denied.hides(&real, p)))
+		// (The key: after a restart it is looked up again, see `Config::restore`.)
+		Some(Source::path(&real).filter(move |p| !denied.hides(&real, p)).key(rel))
 	}
 
 	/// The entries of `rel` (the roots for ""), folders first; empty when refused.
@@ -156,6 +156,25 @@ impl FsRoots {
 			.collect();
 		out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 		cap(out)
+	}
+}
+
+/// See [`FsRoots::open`]: each root as it was given, what it hides, and its real path.
+pub(crate) struct Open(Vec<(PathBuf, Denied, PathBuf)>);
+
+impl Open {
+	/// May clients read and write `path`? It need not be there yet; then this holds for what is made there. Nothing on
+	/// the way to it may be a link.
+	pub fn allows(&self, path: &Path) -> bool {
+		self.0.iter().any(|(given, denied, root)| {
+			let Ok(rest) = path.strip_prefix(root).or_else(|_| path.strip_prefix(given)) else { return false };
+			if rest.components().any(|c| !matches!(c, Component::Normal(_))) {
+				return false;
+			}
+			let path = root.join(rest);
+			let there = path.ancestors().find(|p| std::fs::symlink_metadata(p).is_ok());
+			there.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|real| real == p)) && !denied.hides(root, &path)
+		})
 	}
 }
 
@@ -396,11 +415,25 @@ mod tests {
 			assert!(roots.resolve(p).is_none() && roots.source(p).is_none(), "{p}");
 		}
 		assert!(roots.list("mnt/usb0").is_empty(), "{:?}", roots.list("mnt/usb0"));
+		let open = roots.open(None);
 		for p in ["data", "data/games", "data/games/App", "mnt/usb0", "received"] {
 			let real = roots.resolve(p).unwrap_or_else(|| panic!("{p}"));
-			assert!(roots.allows(&real), "{p}");
+			assert!(open.allows(&real) && open.allows(&real.join("new")) && open.allows(&real.join("new/deep.txt")), "{p}");
 		}
-		assert!(!roots.allows(&own) && !roots.allows(&dir.join("data/games/link")) && !roots.allows(&dir));
+		assert!(!open.allows(&dir) && !open.allows(Path::new("data")) && !open.allows(Path::new("/")));
+		// Neither what is there under another name, nor what would be made there.
+		for p in [
+			"data/app", "data/app/new", "data/app/identity.key", "data/games/link", "data/games/link/new", "data/games/../app/new",
+			"mnt/usb0/photo.png", "mnt/usb0/state/new", "mnt/usb0/PULSAR-APP/new", "mnt/usb0/pulsar-APP", "mnt/usb1/Pulsar-App/transfers/x",
+			"data/app/received/../identity.key", "none/x",
+		] {
+			assert!(!open.allows(&dir.join(p)), "{p}");
+		}
+		// A folder shared besides the roots, also when it was given through a link.
+		let link = dir.join("way");
+		symlink(own.join("transfers"), &link).unwrap();
+		assert!(roots.open(Some(&link)).allows(&link.join("Game/new")));
+		assert!(!roots.open(Some(&link)).allows(&own.join("identity.key")));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

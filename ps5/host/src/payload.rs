@@ -138,6 +138,8 @@ struct Status {
 	address: Option<String>,
 	/// The relay refused registration for want of a password: `Some(wrong)`.
 	relay_auth: Option<bool>,
+	/// It refuses the registration for another reason, for now.
+	relay_trouble: Option<pulsar_console_ui::RelayTrouble>,
 	/// The chat with the connected device.
 	chat: Vec<pulsar_console_ui::ChatLine>,
 	blocked: bool,
@@ -303,7 +305,7 @@ fn host_copies(
 		drives: vec!["/mnt/usb".into(), "/mnt/ext".into()],
 		volume: Arc::new(pulsar_host_engine::volume_of),
 		on_start: Arc::new(move |session, peer, transfers| started.started(Side::Host, session, peer, name(session), transfers)),
-		on_status: Arc::new(move |session, s, place| status.status(Side::Host, session, s, place).into_iter().for_each(|n| news(session, n))),
+		on_status: Arc::new(move |session, s| status.status(Side::Host, session, s).into_iter().for_each(|n| news(session, n))),
 	}
 }
 
@@ -330,6 +332,7 @@ impl HostManager {
 				}
 				HostEvent::Registered { id } => {
 					st.relay_auth = None;
+					st.relay_trouble = None;
 					st.id = Some(id);
 					st.relay_ok = true;
 					notify(&if st.otp.is_empty() { format!("Pulsar host ready\nID {}", group(id)) } else { format!("Pulsar host ready\nID {}  ·  password {}", group(id), st.otp) });
@@ -347,6 +350,7 @@ impl HostManager {
 					} else if error.contains("relay authentication failed") {
 						st.relay_auth = Some(true);
 					}
+					st.relay_trouble = crate::app::relay_trouble(&error);
 					if fatal {
 						notify(&format!("Pulsar host: {error}"));
 					}
@@ -849,6 +853,10 @@ impl HostControl for HostManager {
 		self.status.lock().unwrap().relay_auth
 	}
 
+	fn relay_trouble(&self) -> Option<pulsar_console_ui::RelayTrouble> {
+		self.status.lock().unwrap().relay_trouble
+	}
+
 	fn relay_signed_in(&self) -> bool {
 		let config = HostConfig::load(DIR);
 		config.core.relay_key_for(&config.core.relay).is_some()
@@ -860,6 +868,7 @@ impl HostControl for HostManager {
 			let mut st = self.status.lock().unwrap();
 			st.relay_creds = Some((password.to_string(), code.map(str::to_string)));
 			st.relay_auth = None;
+			st.relay_trouble = None;
 		}
 		self.restart();
 	}

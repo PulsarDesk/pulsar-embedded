@@ -30,7 +30,6 @@ mod config;
 pub mod copies;
 pub mod files;
 mod host;
-pub mod journal;
 pub mod pairing;
 mod session;
 mod store;
@@ -45,7 +44,7 @@ pub use backend::{
 pub use config::{
 	Approval, ApprovalRequest, Approver, AuthVia, BusyPolicy, EventSink, HostConfig, HostEvent, HostOptions, PeerInfo, StreamInfo,
 };
-pub use copies::{volume_of, Copies, Place, Trouble, Volume};
+pub use copies::{volume_of, Copies, Volume};
 pub use files::FsRoots;
 pub use throttle::Source;
 pub use host::{resolve_relay, run, GameLibrary, Host, HostError, HostExtras, WakeInfoFn};

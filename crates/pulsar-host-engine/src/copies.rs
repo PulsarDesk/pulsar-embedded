@@ -6,22 +6,22 @@
 //! [`Copies::received`].
 //!
 //! The core keeps a transfer's half files in the target folder, so finishing is a rename on the target's own file
-//! system, and it asks that file system for free space. It goes on with a stored transfer without asking for the folder
-//! again, though, and a mount point stays behind as an ordinary folder when its drive is pulled out. So the file system
-//! a copy began on is remembered here ([`Volume`]), and a copy whose drive is gone is stopped, not continued next to it.
+//! system, and it asks that file system for free space. A mount point stays behind as an ordinary folder when its drive
+//! is pulled out, so the file system a copy began on ([`Volume`]) is kept with it (`Target::note`) and compared whenever
+//! it goes on and before each write: a copy whose drive is gone stops, and is not continued next to it.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pulsar_core::transfer::{self, Config, Offer, Reason, State, Status, Transfers};
+use pulsar_core::transfer::{self, Config, Existing, Offer, Reason, Status, Target, Transfers};
 use pulsar_core::Session;
 use serde::{Deserialize, Serialize};
 
-use crate::files::FsRoots;
-use crate::journal;
+use crate::files::{FsRoots, Open};
+
+/// What is hidden from the clients is looked up again after this long, while a copy runs.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
 /// The file system a folder is on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,34 +35,14 @@ pub struct Volume {
 /// See [`Copies::volume`].
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Option<Volume> + Send + Sync>;
 
-/// Why a target folder cannot be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trouble {
-	/// Nothing can be written there (a system partition, a mounted image).
-	ReadOnly,
-	/// There is no such folder for a client.
-	NoFolder,
-	/// The drive it is on is not connected.
-	NoDrive,
-}
-
-/// Where a copy goes, next to its [`Status`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Place {
-	/// The target folder (incoming copies).
-	pub folder: Option<PathBuf>,
-	/// It was refused, or stands still, because of that folder. The status then only has a general reason.
-	pub trouble: Option<Trouble>,
-}
-
 /// File transfers with the clients (`HostExtras::copies`; none without it). A client needs control for them, asked all
 /// the time: taking it, or removing the device's pairing, stops them at once.
 #[derive(Clone)]
 pub struct Copies {
 	/// A private folder for what is needed to go on after a dropped connection or a restart.
 	pub state_dir: PathBuf,
-	/// Where files and folders are saved that a client sends without naming a folder. Nothing, here or in a named
-	/// folder, is saved over something that is there: it gets another name.
+	/// Where files and folders are saved that a client sends without naming a folder. What is there, here or in a named
+	/// folder, stays, and the new one gets another name; only a folder that the client's user wants updated is changed.
 	pub received: PathBuf,
 	/// The permissions received files get (`None`: the system's default).
 	pub file_mode: Option<u32>,
@@ -74,8 +54,9 @@ pub struct Copies {
 	/// A session (its id) with this device (its key, hex) has its transfers from now on, until
 	/// [`crate::HostEvent::SessionEnded`]: drop them then.
 	pub on_start: Arc<dyn Fn(u64, String, Transfers) + Send + Sync>,
-	/// How a session's transfers go; from a thread of the transfer.
-	pub on_status: Arc<dyn Fn(u64, Status, Place) + Send + Sync>,
+	/// How a session's transfers go; from a thread of the transfer. What this host itself sends may come back with a
+	/// question ([`Status::question`]) for its user.
+	pub on_status: Arc<dyn Fn(u64, Status) + Send + Sync>,
 }
 
 /// The file system `path` is on, `None` when that is not known (also: the path is not there).
@@ -127,194 +108,110 @@ fn device(path: &Path) -> Option<u64> {
 	path.exists().then_some(0)
 }
 
-/// A named target folder and the file system it was on when the copy began.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Target {
-	folder: PathBuf,
+/// The note of a target folder that a client named. (The received files have none.)
+#[derive(Serialize, Deserialize)]
+struct Began {
+	/// What the folder was on when the copy began, if that is known.
 	volume: Option<Volume>,
-}
-
-fn file(state_dir: &Path) -> PathBuf {
-	state_dir.join("targets.json")
-}
-
-fn load(state_dir: &Path) -> HashMap<String, Target> {
-	std::fs::read(file(state_dir)).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
-}
-
-fn key(peer: &str, id: &str) -> String {
-	format!("{peer}/{id}")
-}
-
-/// The target folders of the unfinished copies in `state_dir` that go somewhere else than to the received files:
-/// `(peer, id)` as in [`transfer::stored`].
-pub fn stored_folder(state_dir: &Path) -> impl Fn(&str, &str) -> Option<PathBuf> {
-	let all = load(state_dir);
-	move |peer, id| all.get(&key(peer, id)).map(|t| t.folder.clone())
-}
-
-/// What `accept` decided, for the status that follows it.
-enum Chosen {
-	Received,
-	Named(Target),
-	Refused(Place),
-}
-
-thread_local! {
-	/// A transfer writes on one thread of its own, which first asks `accept` (nameless) and then reports (with the id).
-	static CHOSEN: RefCell<Option<Chosen>> = const { RefCell::new(None) };
-	/// The target folder of the transfer this thread writes, and its device; without one nothing is written.
-	static WRITING: RefCell<Option<(PathBuf, Option<u64>)>> = const { RefCell::new(None) };
-}
-
-/// Before every write of a copy: still the file system it began on? (An open file of a drive that is gone fails by
-/// itself; the next small one would be made in the empty mount point.)
-fn still_there(_len: usize) -> std::io::Result<()> {
-	WRITING.with_borrow(|w| match w {
-		Some((folder, dev)) if dev.is_none() || device(folder) != *dev => Err(std::io::Error::other("the target's drive is gone")),
-		_ => Ok(()),
-	})
 }
 
 /// The clients' copies of one host.
 pub(crate) struct Desk {
 	app: Copies,
 	roots: Arc<FsRoots>,
-	/// Unfinished copies into a named folder, by peer and id (the others go to `received`), and those given up while their
-	/// drive was out: see [`Desk::sweep`].
-	targets: Mutex<HashMap<String, Target>>,
-	/// Stopped because of their folder, until they run again.
-	troubles: Mutex<HashMap<String, Trouble>>,
+	/// What the clients may touch, and when that was looked up.
+	open: Mutex<Option<(Instant, Arc<Open>)>>,
 }
-
-/// A session's transfers, for what their own callbacks have to do with them. Dropped with the session.
-pub(crate) struct Held(#[allow(dead_code)] Arc<Mutex<Option<Transfers>>>);
 
 impl Desk {
 	pub fn new(app: Copies, roots: Option<FsRoots>) -> Arc<Self> {
-		let targets = Mutex::new(load(&app.state_dir));
-		let desk = Self { app, roots: Arc::new(roots.unwrap_or_default()), targets, troubles: Mutex::default() };
-		desk.sweep();
+		let desk = Self { app, roots: Arc::new(roots.unwrap_or_default()), open: Mutex::default() };
+		desk.tidy();
 		Arc::new(desk)
 	}
 
-	/// Copies that are not kept any more (cancelled, their pairing removed, too old; not always through this one) are
-	/// forgotten. The core deletes their half files, but not from a drive that is out: those go here when it is back.
-	fn sweep(&self) {
-		let mut targets = self.targets.lock().unwrap();
-		let before = targets.len();
-		targets.retain(|key, t| {
-			let Some((peer, id)) = key.split_once('/') else { return false };
-			if journal::kept(&self.app.state_dir, peer, id) {
-				return true;
-			}
-			let there = self.check(t);
-			if there.is_ok() {
-				journal::half_files(&t.folder, peer, id).iter().for_each(|p| drop(std::fs::remove_file(p)));
-			}
-			there == Err(Trouble::NoDrive)
-		});
-		if targets.len() != before {
-			self.save(&targets);
-		}
+	/// Half files that could not be deleted because their drive was out go, if it is back. (The core does this with each
+	/// session, too.)
+	fn tidy(&self) {
+		transfer::sweep(&self.app.state_dir, Duration::MAX);
 	}
 
 	/// The transfers of an accepted session. `allowed`: the client has control.
-	pub async fn start(self: &Arc<Self>, session: &Session, allowed: impl Fn() -> bool + Send + Sync + 'static) -> (Transfers, Held) {
+	pub async fn start(self: &Arc<Self>, session: &Session, allowed: impl Fn() -> bool + Send + Sync + 'static) -> Transfers {
 		let sid = session.id();
-		let desk = self.clone();
-		tokio::task::spawn_blocking(move || desk.sweep());
 		let mut config = Config::new(&self.app.state_dir);
 		config.allowed = Arc::new(allowed);
 		config.file_mode = self.app.file_mode;
-		config.accept = {
-			let desk = self.clone();
-			Arc::new(move |offer| desk.accept(offer))
-		};
-		config.resolve = {
-			let roots = self.roots.clone();
-			Arc::new(move |path| roots.source(path))
-		};
-		config.before_write = Some(Arc::new(still_there));
-		let held = Arc::new(Mutex::new(None));
-		config.on_status = {
-			let (desk, held) = (self.clone(), Arc::downgrade(&held));
-			Arc::new(move |s| desk.status(sid, s, &held))
-		};
+		config.existing = Existing::Ask;
+		let desk = self.clone();
+		config.accept = Arc::new(move |offer| desk.accept(offer));
+		let desk = self.clone();
+		config.before_write = Some(Arc::new(move |w| desk.check(w.target)));
+		let desk = self.clone();
+		config.overwrite = Some(Arc::new(move |path| desk.open().allows(path)));
+		// What a client fetches is looked up again after a restart, by the same path.
+		let (now, later) = (self.roots.clone(), self.roots.clone());
+		config.resolve = Arc::new(move |path| now.source(path));
+		config.restore = Arc::new(move |path| later.source(path));
+		let on_status = self.app.on_status.clone();
+		config.on_status = Arc::new(move |s| on_status(sid, s));
 		let transfers = Transfers::start(session, config).await;
-		*held.lock().unwrap() = Some(transfers.clone());
 		let key = session.peer_pubkey().await.map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
 		(self.app.on_start)(sid, key, transfers.clone());
-		(transfers, Held(held))
+		transfers
 	}
 
 	/// Pairings were removed: nothing of these devices goes on, their half files go.
 	pub fn forget(&self, keys: &[[u8; 32]]) {
-		for k in keys {
-			transfer::forget_peer(&self.app.state_dir, k);
-			let peer: String = k.iter().map(|b| format!("{b:02x}")).collect();
-			// (The core leaves a journal that it cannot read.)
-			let of = |k: &String| k.split_once('/').filter(|(p, _)| *p == peer).map(|(_, id)| id.to_string());
-			let left: Vec<String> = self.targets.lock().unwrap().keys().filter_map(of).collect();
-			left.iter().for_each(|id| journal::remove(&self.app.state_dir, &peer, id));
-		}
-		self.sweep();
+		keys.iter().for_each(|k| transfer::forget_peer(&self.app.state_dir, k));
 	}
 
-	fn save(&self, targets: &HashMap<String, Target>) {
-		let path = file(&self.app.state_dir);
-		if targets.is_empty() && !path.exists() {
-			return;
-		}
-		// (The folder may not be there yet: a transfer makes it, for this user only, before it reports.)
-		let tmp = path.with_extension("tmp");
-		let text = serde_json::to_vec(targets).unwrap_or_default();
-		if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
-			tracing::warn!(%e, "the target folders of the copies could not be saved");
-		}
-	}
-
-	fn accept(&self, offer: &Offer) -> Result<PathBuf, Reason> {
-		self.sweep();
-		let (chosen, answer) = match self.choose(&offer.dest) {
-			Ok(None) => (Chosen::Received, Ok(self.app.received.clone())),
-			Ok(Some(t)) => (Chosen::Named(t.clone()), Ok(t.folder)),
-			Err(trouble) => {
-				tracing::info!(dest = ?offer.dest, ?trouble, "a copy into this folder is refused");
-				let place = Place { folder: self.roots.lexical(&offer.dest), trouble: Some(trouble) };
-				(Chosen::Refused(place), Err(Reason::Refused))
+	fn accept(&self, offer: &Offer) -> Result<Target, Reason> {
+		let target = match &offer.target {
+			// This host's own user chose the folder.
+			Some(t) if offer.requested => return Ok(t.clone()),
+			Some(t) if offer.going_on => self.check(t).and_then(|_| {
+				if !t.note.is_empty() {
+					writable(&t.folder)?;
+				}
+				Ok(t.clone())
+			}),
+			_ => {
+				self.tidy();
+				self.choose(&offer.dest)
 			}
 		};
-		CHOSEN.set(Some(chosen));
-		answer
+		target.inspect_err(|why| tracing::info!(dest = ?offer.dest, folder = ?offer.target, ?why, "a copy cannot be saved there"))
 	}
 
-	/// The folder a client named, `None` for the received files.
-	fn choose(&self, dest: &str) -> Result<Option<Target>, Trouble> {
+	/// The folder a client named, or the one for the received files.
+	fn choose(&self, dest: &str) -> Result<Target, Reason> {
+		let received = || Ok(Target::from(self.app.received.clone()));
 		if dest.trim_matches('/').is_empty() {
-			return Ok(None);
+			return received();
 		}
 		// The received files' own root: the folder is made with the first one.
 		if !dest.trim_matches('/').contains('/') && self.roots.lexical(dest).as_ref() == Some(&self.app.received) {
-			return Ok(None);
+			return received();
 		}
 		let folder = self.roots.resolve(dest).filter(|p| p.is_dir()).ok_or_else(|| {
 			// The folder is on a drive that is not there: say that.
 			match self.roots.lexical(dest) {
-				Some(p) if self.unplugged(&p) => Trouble::NoDrive,
-				_ => Trouble::NoFolder,
+				Some(p) if self.unplugged(&p) => Reason::NoDrive,
+				_ => Reason::NoFolder,
 			}
 		})?;
 		if std::fs::canonicalize(&self.app.received).is_ok_and(|r| r == folder) {
-			return Ok(None);
+			return received();
 		}
 		// First what is there, then the checks: a drive that goes meanwhile is missed by them, or by [`Desk::check`] later.
 		let volume = (self.app.volume)(&folder);
 		if self.unplugged(&folder) {
-			return Err(Trouble::NoDrive);
+			return Err(Reason::NoDrive);
 		}
 		writable(&folder)?;
-		Ok(Some(Target { folder, volume }))
+		let note = serde_json::to_string(&Began { volume }).map_err(|_| Reason::Other)?;
+		Ok(Target { folder, note })
 	}
 
 	/// The path belongs to a drive, and none is mounted there.
@@ -329,98 +226,40 @@ impl Desk {
 		})
 	}
 
-	/// Can a copy that began here go on here?
-	fn check(&self, t: &Target) -> Result<(), Trouble> {
-		let there = t.folder.is_dir();
-		if let Some(began) = &t.volume {
+	fn open(&self) -> Arc<Open> {
+		let mut open = self.open.lock().unwrap();
+		if let Some((_, known)) = open.as_ref().filter(|(at, _)| at.elapsed() < LOOK_AGAIN) {
+			return known.clone();
+		}
+		let now = Arc::new(self.roots.open(Some(&self.app.received)));
+		*open = Some((Instant::now(), now.clone()));
+		now
+	}
+
+	/// Can a copy that began here write here? Asked before each write, and never answered from memory: the next file
+	/// would be made in the empty mount point.
+	fn check(&self, t: &Target) -> Result<(), Reason> {
+		if t.note.is_empty() && t.folder == self.app.received {
+			return Ok(());
+		}
+		let began: Began = match &t.note[..] {
+			"" => Began { volume: None },
+			note => serde_json::from_str(note).map_err(|_| Reason::NoDrive)?,
+		};
+		if let Some(began) = began.volume {
 			// (Without the folder, the nearest one above it tells whether the drive is there.)
 			let at = t.folder.ancestors().find(|p| p.is_dir()).unwrap_or(&t.folder);
-			if (self.app.volume)(at).as_ref() != Some(began) {
-				return Err(Trouble::NoDrive);
+			if (self.app.volume)(at).as_ref() != Some(&began) {
+				return Err(Reason::NoDrive);
 			}
 		}
-		if there && self.roots.allows(&t.folder) { Ok(()) } else { Err(Trouble::NoFolder) }
-	}
-
-	fn status(&self, session: u64, s: Status, held: &Weak<Mutex<Option<Transfers>>>) {
-		let tell = |s, place| (self.app.on_status)(session, s, place);
-		if s.outgoing {
-			return tell(s, Place::default());
-		}
-		let key = key(&s.peer, &s.id);
-		match CHOSEN.take() {
-			Some(Chosen::Refused(place)) => return tell(s, place),
-			Some(Chosen::Named(t)) => {
-				let mut targets = self.targets.lock().unwrap();
-				targets.insert(key.clone(), t);
-				self.save(&targets);
-			}
-			_ => {}
-		}
-		let target = self.targets.lock().unwrap().get(&key).cloned();
-		let folder = Some(target.as_ref().map_or_else(|| self.app.received.clone(), |t| t.folder.clone()));
-		let mut trouble = None;
-		match (s.state, &target) {
-			(State::Running, Some(t)) => {
-				if let Err(why) = self.check(t) {
-					tracing::warn!(folder = %t.folder.display(), ?why, "a copy cannot go on");
-					self.troubles.lock().unwrap().insert(key, why);
-					WRITING.set(Some((t.folder.clone(), None)));
-					// Not told: what follows is that it stands.
-					return hold(&s.id, held);
-				}
-				self.troubles.lock().unwrap().remove(&key);
-				WRITING.set(Some((t.folder.clone(), device(&t.folder))));
-			}
-			(State::Paused(why), t) => {
-				trouble = self.troubles.lock().unwrap().get(&key).copied();
-				if let (Some(t), Reason::DiskError, None) = (t, why, trouble) {
-					trouble = self.check(t).err();
-				}
-				// What was written last may never have reached a drive that is pulled out now or while the copy stands. And
-				// the core, when it finds such a loss after a restart, does not note it: a second go would trust it again.
-				journal::distrust(&self.app.state_dir, &s.peer, &s.id);
-			}
-			(State::Failed(_), t) => {
-				self.troubles.lock().unwrap().remove(&key);
-				if t.is_some() {
-					self.sweep();
-				}
-			}
-			(State::Done, t) => {
-				self.troubles.lock().unwrap().remove(&key);
-				if t.is_some() {
-					let mut targets = self.targets.lock().unwrap();
-					targets.remove(&key);
-					self.save(&targets);
-				}
-			}
-			_ => {}
-		}
-		tell(s, Place { folder, trouble });
-	}
-}
-
-/// Stop the transfer this thread is about to go on with, before it writes: the core has no question for that, so it is
-/// paused, which it looks at before the next thing that comes in. (Should that be late, [`still_there`] refuses the data.)
-fn hold(id: &str, held: &Weak<Mutex<Option<Transfers>>>) {
-	let until = Instant::now() + Duration::from_secs(2);
-	// The first report may come before the session's transfers are at hand.
-	while Instant::now() < until {
-		let Some(held) = held.upgrade() else { return };
-		let transfers = held.lock().unwrap().clone();
-		if let Some(t) = transfers {
-			t.pause(id);
-			std::thread::sleep(Duration::from_millis(300));
-			return;
-		}
-		std::thread::sleep(Duration::from_millis(10));
+		if t.folder.is_dir() && self.open().allows(&t.folder) { Ok(()) } else { Err(Reason::NoFolder) }
 	}
 }
 
 /// Try it: rights, read-only mounts and drives that are going all look different, and this is what counts. (A full one
 /// is the core's to tell: that can go on when there is room.)
-fn writable(folder: &Path) -> Result<(), Trouble> {
+fn writable(folder: &Path) -> Result<(), Reason> {
 	let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
 	let path = folder.join(format!(".pulsar-{:x}-{nanos:x}", std::process::id()));
 	match std::fs::File::options().write(true).create_new(true).open(&path) {
@@ -431,7 +270,7 @@ fn writable(folder: &Path) -> Result<(), Trouble> {
 		Err(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded | std::io::ErrorKind::AlreadyExists) => Ok(()),
 		Err(e) => {
 			tracing::info!(%e, folder = %folder.display(), "nothing can be written there");
-			Err(Trouble::ReadOnly)
+			Err(Reason::ReadOnly)
 		}
 	}
 }
@@ -455,7 +294,7 @@ mod tests {
 			drives: vec![dir.join("mnt/usb")],
 			volume,
 			on_start: Arc::new(|_, _, _| {}),
-			on_status: Arc::new(|_, _, _| {}),
+			on_status: Arc::new(|_, _| {}),
 		};
 		let root = |n: &str, p: &str| (n.to_string(), dir.join(p));
 		let roots = FsRoots(vec![root("data", "data"), root("mnt", "mnt"), root("received", "data/app/received")], vec![dir.join("data/app")]);
@@ -474,133 +313,106 @@ mod tests {
 		symlink(dir.join("data/app"), dir.join("data/link")).unwrap();
 		std::fs::create_dir_all(dir.join("data/system")).unwrap();
 		std::fs::set_permissions(dir.join("data/system"), std::fs::Permissions::from_mode(0o555)).unwrap();
-		let folder = |dest: &str| desk.choose(dest).map(|t| t.map(|t| t.folder.strip_prefix(&dir).unwrap().display().to_string()));
+		let folder = |dest: &str| {
+			let t = desk.choose(dest)?;
+			assert_eq!(t.note.is_empty(), t.folder == desk.app.received, "{dest:?}");
+			Ok(t.folder.strip_prefix(&dir).unwrap().display().to_string())
+		};
 		for dest in ["", "/", "received", "received/"] {
-			assert_eq!(folder(dest), Ok(None), "{dest:?}");
+			assert_eq!(folder(dest), Ok("data/app/received".into()), "{dest:?}");
 		}
 		for dest in ["data", "data/homebrew", "mnt/usb0", "mnt/usb0/games", "/data/homebrew/"] {
-			assert_eq!(folder(dest), Ok(Some(dest.trim_matches('/').to_string())));
+			assert_eq!(folder(dest), Ok(dest.trim_matches('/').to_string()));
 		}
-		assert_eq!(folder("received/sub"), Ok(Some("data/app/received/sub".into())));
+		assert_eq!(folder("received/sub"), Ok("data/app/received/sub".into()));
 		for dest in ["data/none", "data/file", "data/app", "data/app/transfers", "data/link", "data/../data/app", "data/homebrew/..", "..", "etc", "none/x"] {
-			assert_eq!(folder(dest), Err(Trouble::NoFolder), "{dest}");
+			assert_eq!(folder(dest), Err(Reason::NoFolder), "{dest}");
 		}
 		for dest in ["mnt/usb1", "mnt/usb1/games", "mnt/usb2/games"] {
-			assert_eq!(folder(dest), Err(Trouble::NoDrive), "{dest}");
+			assert_eq!(folder(dest), Err(Reason::NoDrive), "{dest}");
 		}
-		assert_eq!(folder("mnt/usb0/gone"), Err(Trouble::NoFolder), "the drive is there");
+		assert_eq!(folder("mnt/usb0/gone"), Err(Reason::NoFolder), "the drive is there");
 		// (Root may write anywhere but on a read-only mount.)
 		if std::fs::write(dir.join("data/system/x"), b"").is_err() {
-			assert_eq!(folder("data/system"), Err(Trouble::ReadOnly));
+			assert_eq!(folder("data/system"), Err(Reason::ReadOnly));
 		}
 		assert_eq!(std::fs::read_dir(dir.join("data/homebrew")).unwrap().count(), 0, "trying leaves nothing");
 		let _ = std::fs::set_permissions(dir.join("data/system"), std::fs::Permissions::from_mode(0o755));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
+	fn offer(dest: &str, target: Option<&Target>, going_on: bool) -> Offer {
+		Offer { dest: dest.into(), target: target.cloned(), going_on, ..Offer::default() }
+	}
+
 	#[test]
 	fn a_copy_goes_on_only_where_it_began() {
-		let now = Arc::new(Mutex::new(Some(Volume { mount: "/".into(), size: 1 })));
+		let volume = |mount: &str, size| Some(Volume { mount: mount.into(), size });
+		let now = Arc::new(Mutex::new(volume("/", 1)));
 		let (dir, desk) = desk("check", Arc::new({
 			let now = now.clone();
 			move |_| now.lock().unwrap().clone()
 		}));
-		let t = desk.choose("data/homebrew").unwrap().unwrap();
-		assert_eq!(desk.check(&t), Ok(()));
-		for other in [None, Some(Volume { mount: "/".into(), size: 2 }), Some(Volume { mount: "/mnt".into(), size: 1 })] {
+		let t = desk.accept(&offer("data/homebrew", None, false)).unwrap();
+		// Before each write, and when it goes on. (What the client names then changes nothing.)
+		let answers = || (desk.check(&t), desk.accept(&offer("data", Some(&t), true)).map(|again| assert_eq!(again, t)));
+		assert_eq!(answers(), (Ok(()), Ok(())));
+		for other in [None, volume("/", 2), volume("/mnt", 1)] {
 			*now.lock().unwrap() = other;
-			assert_eq!(desk.check(&t), Err(Trouble::NoDrive));
+			assert_eq!(answers(), (Err(Reason::NoDrive), Err(Reason::NoDrive)));
 		}
-		*now.lock().unwrap() = t.volume.clone();
+		*now.lock().unwrap() = volume("/", 1);
+		assert_eq!(answers(), (Ok(()), Ok(())), "it is back");
+		let broken = Target { note: "{".into(), ..t.clone() };
+		assert_eq!(desk.check(&broken), Err(Reason::NoDrive));
 		std::fs::remove_dir(&t.folder).unwrap();
-		assert_eq!(desk.check(&t), Err(Trouble::NoFolder));
+		assert_eq!(answers(), (Err(Reason::NoFolder), Err(Reason::NoFolder)));
 		symlink(dir.join("data/app"), &t.folder).unwrap();
-		assert_eq!(desk.check(&t), Err(Trouble::NoFolder), "a link into the private folder took its place");
+		assert_eq!(answers(), (Err(Reason::NoFolder), Err(Reason::NoFolder)), "a link into the private folder took its place");
+		// One without a note goes nowhere but to the received files.
+		assert_eq!(desk.check(&desk.app.received.clone().into()), Ok(()));
+		assert_eq!(desk.check(&dir.join("data/app/transfers").into()), Err(Reason::NoFolder));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Not even the volume of the moment before counts: the next file would be made in the empty mount point.
+	#[test]
+	fn a_write_after_the_drive_went_is_refused_at_once() {
+		let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let (dir, desk) = desk("late", Arc::new({
+			let there = there.clone();
+			move |_| there.load(std::sync::atomic::Ordering::SeqCst).then(|| Volume { mount: "/".into(), size: 1 })
+		}));
+		let t = desk.choose("data/homebrew").unwrap();
+		for _ in 0..3 {
+			assert_eq!(desk.check(&t), Ok(()));
+			there.store(false, std::sync::atomic::Ordering::SeqCst);
+			assert_eq!(desk.check(&t), Err(Reason::NoDrive));
+			there.store(true, std::sync::atomic::Ordering::SeqCst);
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
-	fn a_write_after_the_drive_went_is_refused() {
-		let dir = std::env::temp_dir();
-		assert!(still_there(1).is_ok(), "nothing is known: received files");
-		WRITING.set(Some((dir.clone(), device(&dir))));
-		assert!(still_there(1).is_ok());
-		WRITING.set(Some((dir.clone(), device(&dir).map(|d| d + 1))));
-		assert!(still_there(1).is_err());
-		WRITING.set(Some((dir.join("no such folder"), Some(1))));
-		assert!(still_there(1).is_err());
-		WRITING.set(Some((dir.join("no such folder"), None)));
-		assert!(still_there(1).is_err(), "gone before its device was known");
-		WRITING.set(None);
-	}
-
-	/// The journal and the half file of an unfinished copy of the peer "ab" into `t`, as the core leaves them.
-	fn unfinished(desk: &Desk, id: &str, t: &Target) -> (PathBuf, PathBuf) {
-		unfinished_of(desk, "ab", id, t)
-	}
-
-	fn unfinished_of(desk: &Desk, peer: &str, id: &str, t: &Target) -> (PathBuf, PathBuf) {
-		use sha2::{Digest, Sha256};
-		let sum: String = Sha256::digest(format!("{peer}/{id}"))[..12].iter().map(|b| format!("{b:02x}")).collect();
-		let (log, part) = (desk.app.state_dir.join(format!("in-{sum}.log")), t.folder.join(format!(".pulsar-{sum}.part")));
-		let head = serde_json::json!({"head": {"peer": peer, "id": id, "name": "x", "root": t.folder}});
-		// (The name ends inside the last 16 bytes, where the core looks for the end.)
-		std::fs::write(&log, format!("{head}\n{{\"run\":1}}\n{{\"d\":[\"\u{418}\u{433}\u{440}\u{430}\",\"\u{418}\u{433}\u{440}\u{430}\"]}}\n")).unwrap();
-		std::fs::write(&part, b"half").unwrap();
-		let mut targets = desk.targets.lock().unwrap();
-		targets.insert(key(peer, id), t.clone());
-		desk.save(&targets);
-		(log, part)
-	}
-
-	fn status(id: &str, state: State) -> Status {
-		Status {
-			id: id.into(),
-			peer: "ab".into(),
-			outgoing: false,
-			name: "x".into(),
-			state,
-			files: 0,
-			bytes: 0,
-			files_total: None,
-			bytes_total: None,
-			bytes_per_s: 0,
-			current: String::new(),
-			problems: Vec::new(),
-			problem_count: 0,
-			links: 0,
-			saved_as: None,
-			confirmed: true,
+	fn a_folder_that_became_read_only_is_named_when_it_goes_on() {
+		let (dir, desk) = desk("read-only", Arc::new(|_| Some(Volume { mount: "/".into(), size: 1 })));
+		let t = desk.choose("data/homebrew").unwrap();
+		std::fs::set_permissions(&t.folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+		// (Root may write anywhere but on a read-only mount.)
+		if std::fs::write(t.folder.join("x"), b"").is_err() {
+			assert_eq!(desk.accept(&offer("", Some(&t), true)), Err(Reason::ReadOnly));
 		}
+		std::fs::set_permissions(&t.folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+		assert_eq!(desk.accept(&offer("", Some(&t), true)), Ok(t));
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
 	fn the_received_files_can_be_named_before_the_first_one_came() {
 		let (dir, desk) = desk("first", Arc::new(|_| None));
 		std::fs::remove_dir_all(dir.join("data/app/received")).unwrap();
-		assert_eq!(desk.choose("received"), Ok(None));
-		assert_eq!(desk.choose("received/none"), Err(Trouble::NoFolder));
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	/// The pause that stops a copy without its drive may come late, or not at all: nothing is written until then.
-	#[test]
-	fn a_copy_without_its_drive_writes_nothing_even_when_the_pause_is_late() {
-		let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
-		let (dir, desk) = desk("late", Arc::new({
-			let there = there.clone();
-			move |_| there.load(std::sync::atomic::Ordering::SeqCst).then(|| Volume { mount: "/".into(), size: 1 })
-		}));
-		let t = desk.choose("data/homebrew").unwrap().unwrap();
-		unfinished(&desk, "a", &t);
-		there.store(false, std::sync::atomic::Ordering::SeqCst);
-		// (No transfers at hand: nobody pauses it.)
-		desk.status(1, status("a", State::Running), &Weak::new());
-		assert!(still_there(1).is_err());
-		there.store(true, std::sync::atomic::Ordering::SeqCst);
-		desk.status(1, status("a", State::Running), &Weak::new());
-		assert!(still_there(1).is_ok());
-		WRITING.set(None);
+		assert_eq!(desk.choose("received"), Ok(desk.app.received.clone().into()));
+		assert_eq!(desk.choose("received/none"), Err(Reason::NoFolder));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
@@ -617,76 +429,10 @@ mod tests {
 			}
 		}));
 		match desk.choose("mnt/usb0/games") {
-			Err(Trouble::NoDrive) => {}
-			Ok(Some(t)) => assert_eq!(desk.check(&t), Err(Trouble::NoDrive), "{t:?}"),
+			Err(Reason::NoDrive) => {}
+			Ok(t) => assert_eq!(desk.check(&t), Err(Reason::NoDrive), "{t:?}"),
 			t => panic!("{t:?}"),
 		}
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	fn a_target_is_kept_over_a_restart_whatever_its_journal_ends_with() {
-		let (dir, desk) = desk("restart", Arc::new(|_| Some(Volume { mount: "/".into(), size: 1 })));
-		let t = desk.choose("data/homebrew").unwrap().unwrap();
-		let (_, part) = unfinished(&desk, "a", &t);
-		let again = Desk::new(desk.app.clone(), Some((*desk.roots).clone()));
-		assert_eq!(again.targets.lock().unwrap().get("ab/a"), Some(&t));
-		assert!(part.exists());
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	/// Given up while the drive is out, by whatever way (cancelled, its pairing removed, too old): the half file goes when
-	/// the drive is back, also after a restart.
-	#[test]
-	fn a_half_file_on_a_drive_that_is_out_goes_when_it_is_back() {
-		let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
-		let (dir, mut desk) = desk("rest", Arc::new({
-			let there = there.clone();
-			move |p: &Path| {
-				let there = there.load(std::sync::atomic::Ordering::SeqCst);
-				let mount = p.ancestors().find(|a| a.ends_with("usb0")).filter(|_| there).unwrap_or(Path::new("/"));
-				Some(Volume { mount: mount.into(), size: 7 })
-			}
-		}));
-		let (usb, out) = (dir.join("mnt/usb0"), dir.join("drive"));
-		for restart in [false, true] {
-			let t = desk.choose("mnt/usb0/games").unwrap().unwrap();
-			let (log, part) = unfinished(&desk, "a", &t);
-			let (_, other) = unfinished(&desk, "b", &t);
-			// The drive goes; an empty mount point stays.
-			there.store(false, std::sync::atomic::Ordering::SeqCst);
-			std::fs::rename(&usb, &out).unwrap();
-			std::fs::create_dir_all(usb.join("games")).unwrap();
-			transfer::discard(&desk.app.state_dir, "ab", "a");
-			let _ = std::fs::remove_file(&log);
-			desk.sweep();
-			std::fs::remove_dir_all(&usb).unwrap();
-			std::fs::rename(&out, &usb).unwrap();
-			there.store(true, std::sync::atomic::Ordering::SeqCst);
-			assert!(part.exists());
-			if restart {
-				desk = Arc::into_inner(Desk::new(desk.app.clone(), Some((*desk.roots).clone()))).unwrap();
-			}
-			desk.sweep();
-			assert!(!part.exists(), "restart: {restart}");
-			assert!(other.exists(), "that one can go on");
-			assert_eq!(desk.targets.lock().unwrap().keys().collect::<Vec<_>>(), ["ab/b"]);
-		}
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	/// A removed device leaves nothing, also when the core cannot read the end of its journal.
-	#[test]
-	fn a_removed_pairing_leaves_no_half_file() {
-		let (dir, desk) = desk("forget", Arc::new(|_| Some(Volume { mount: "/".into(), size: 1 })));
-		let t = desk.choose("data/homebrew").unwrap().unwrap();
-		let peer = "ab".repeat(32);
-		let (log, part) = unfinished_of(&desk, &peer, "a", &t);
-		let (_, other) = unfinished(&desk, "a", &t);
-		desk.forget(&[[0xab; 32]]);
-		assert!(!log.exists() && !part.exists());
-		assert!(other.exists());
-		assert_eq!(desk.targets.lock().unwrap().keys().collect::<Vec<_>>(), ["ab/a"]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

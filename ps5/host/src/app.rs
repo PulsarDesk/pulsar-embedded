@@ -78,6 +78,10 @@ pub trait HostControl: Send + Sync + 'static {
 	fn relay_auth_needed(&self) -> Option<bool> {
 		None
 	}
+	/// Why the relay does not register the host just now, when that is not about its password.
+	fn relay_trouble(&self) -> Option<pulsar_console_ui::RelayTrouble> {
+		None
+	}
 	/// What other devices call this console.
 	fn device_name(&self) -> String {
 		String::from("PS5")
@@ -1277,6 +1281,14 @@ fn group(id: &str) -> String {
 	}
 }
 
+/// The relay's own limits, by the text of the core's error (that is what the host engine passes on).
+pub(crate) fn relay_trouble(error: &str) -> Option<pulsar_console_ui::RelayTrouble> {
+	use pulsar_client_engine::pulsar_core::ConnError;
+	use pulsar_console_ui::RelayTrouble;
+	let known = [(ConnError::RelayAuthThrottled, RelayTrouble::Throttled), (ConnError::RelayFull, RelayTrouble::Full)];
+	known.into_iter().find(|(e, _)| e.to_string() == error).map(|(_, t)| t)
+}
+
 fn error_text(e: &ClientError) -> String {
 	match e {
 		ClientError::Connect(pulsar_client_engine::pulsar_core::ConnError::RelayAuthRequired { .. }) => {
@@ -1287,6 +1299,9 @@ fn error_text(e: &ClientError) -> String {
 		}
 		ClientError::Connect(c) => {
 			let text = c.to_string();
+			if let Some(trouble) = relay_trouble(&text) {
+				return trouble.text().to_string();
+			}
 			if text.contains("not online") || text.contains("offline") {
 				"That device is not online.".to_string()
 			} else {
@@ -1385,6 +1400,7 @@ impl Brain {
 				code: false,
 				wrong,
 			}),
+			relay_trouble: self.host.relay_trouble(),
 		}
 	}
 
@@ -3848,6 +3864,18 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The host engine passes the core's text on; it is recognised whatever the core calls it.
+	#[test]
+	fn the_relays_limits_have_texts_of_their_own() {
+		use pulsar_client_engine::pulsar_core::ConnError;
+		use pulsar_console_ui::RelayTrouble;
+		for (e, trouble) in [(ConnError::RelayAuthThrottled, RelayTrouble::Throttled), (ConnError::RelayFull, RelayTrouble::Full)] {
+			assert_eq!(relay_trouble(&e.to_string()), Some(trouble));
+			assert_eq!(error_text(&ClientError::Connect(e)), trouble.text());
+		}
+		assert_eq!(relay_trouble(&ConnError::RelayAuthFailed.to_string()), None);
+	}
 
 	#[test]
 	fn pacing_surround_and_90_fps_are_kept() {

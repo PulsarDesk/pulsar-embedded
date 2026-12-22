@@ -593,7 +593,9 @@ impl Host {
 							if fatal {
 								return;
 							}
-							tokio::time::sleep(wait).await;
+							// (The relay is at a limit of its own: asking often does not help.)
+							let limit = matches!(e, ConnError::RelayAuthThrottled | ConnError::RelayFull);
+							tokio::time::sleep(if limit { Duration::from_secs(60) } else { wait }).await;
 							wait = (wait * 2).min(Duration::from_secs(12));
 						}
 					}

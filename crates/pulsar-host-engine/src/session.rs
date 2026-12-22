@@ -942,12 +942,6 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			let blocked = blocked.clone();
 			move || !view_only && !blocked.load(Ordering::SeqCst)
 		};
-		// (`_held` lives as long as the session.)
-		let (transfers, _held) = match &host.copies {
-			Some(c) => Some(c.start(&session, allowed.clone()).await),
-			None => None,
-		}
-		.unzip();
 		let handlers = DataHandlers {
 			outbound: Some(out_rx),
 			game_art: Box::new({
@@ -1023,7 +1017,10 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			}),
 			// Everything about files that comes in, also from older clients. (`on_fs` still answers their listings and
 			// downloads.)
-			transfers,
+			transfers: match &host.copies {
+				Some(c) => Some(c.start(&session, allowed.clone()).await),
+				None => None,
+			},
 			on_fs: match host.files.clone() {
 				Some(roots) => Box::new(crate::files::on_fs(roots, ctx.out.clone(), allowed.clone())),
 				None => Box::new(|_| {}),
