@@ -266,6 +266,10 @@ impl Desk {
 		if dest.trim_matches('/').is_empty() {
 			return Ok(None);
 		}
+		// The received files' own root: the folder is made with the first one.
+		if !dest.trim_matches('/').contains('/') && self.roots.lexical(dest).as_ref() == Some(&self.app.received) {
+			return Ok(None);
+		}
 		let folder = self.roots.resolve(dest).filter(|p| p.is_dir()).ok_or_else(|| {
 			// The folder is on a drive that is not there: say that.
 			match self.roots.lexical(dest) {
@@ -489,6 +493,15 @@ mod tests {
 		WRITING.set(Some((dir.join("no such folder"), 1)));
 		assert!(still_there(1).is_err());
 		WRITING.set(None);
+	}
+
+	#[test]
+	fn the_received_files_can_be_named_before_the_first_one_came() {
+		let (dir, desk) = desk("first", Arc::new(|_| None));
+		std::fs::remove_dir_all(dir.join("data/app/received")).unwrap();
+		assert_eq!(desk.choose("received"), Ok(None));
+		assert_eq!(desk.choose("received/none"), Err(Trouble::NoFolder));
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
