@@ -61,7 +61,7 @@ which means `received`. Released versions cannot name a folder: their files go t
   connected. Nothing goes to `received` instead.
 - **Private folders** (`FsRoots`) are neither read nor written, whatever they are called: "..", links, another letter
   case, a second mount or a hard link (compared by inode number and birth time, because nullfs shows another device
-  number). Browsing and downloads use the same check. A hidden folder looks like one that is not there.
+  number; by the last change where a file system has no birth time). Browsing and downloads use the same check. A hidden folder looks like one that is not there.
 - **Never replaced**: a name that is taken gets a number (the core).
 - **On the target's file system**: free space, and the half files (`.pulsar-*.part` in the target folder), so finishing is
   a rename.
@@ -70,6 +70,10 @@ which means `received`. Released versions cannot name a folder: their files go t
   ordinary folder: so the engine compares before a copy goes on, four times a second and before each write, and pauses
   it. "Continue" on either side goes on when the drive is back. The client's list says "paused" or "could not be
   written"; the chat line names the drive.
+- **Given up while the drive is out** (cancelled, pairing removed, older than 14 days): `targets.json` keeps the entry, and
+  the half file is deleted when the drive is back and the host starts, a device connects or a copy begins.
+- Not covered: empty folders and empty files that come in within a quarter of a second after the drive went are made in the
+  empty mount point. The core asks the engine before it writes data, not before it makes a file or folder.
 - After every pause the last blocks (64 MB at most) are read back and the small files of the last 40 s sent again
   (`journal::distrust`): what was written last may not have reached a drive that was pulled out, and the core trusts its
   journal within one run of the app. Without this the file had a hole of zeros in the test.
@@ -77,7 +81,9 @@ which means `received`. Released versions cannot name a folder: their files go t
   core has for its tests. Replace both when the core offers these things itself. The engine tests fail when the format
   changes.
 - Tests: `crates/testhost/tests/engines.rs`. They need the PS5 recordings in `crates/pulsar-rtp/tests/data` and PASS
-  WITHOUT RUNNING when those are missing. `a_real_drive_is_pulled_out` mounts and unmounts for real (`unshare -rm`).
+  WITHOUT RUNNING when those are missing. `a_real_drive_is_pulled_out` and
+  `a_copy_cancelled_without_its_drive_leaves_nothing_on_it` (engines), and `mounted_again` in `pulsar-host-engine`, mount
+  for real (`unshare -rm`, `--ignored`).
 
 ## 2026-12-22: host access limits (untested on the console)
 
