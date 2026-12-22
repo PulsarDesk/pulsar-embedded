@@ -121,8 +121,8 @@ fn device(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn device(_path: &Path) -> Option<u64> {
-	None
+fn device(path: &Path) -> Option<u64> {
+	path.exists().then_some(0)
 }
 
 /// A named target folder and the file system it was on when the copy began.
@@ -161,15 +161,15 @@ enum Chosen {
 thread_local! {
 	/// A transfer writes on one thread of its own, which first asks `accept` (nameless) and then reports (with the id).
 	static CHOSEN: RefCell<Option<Chosen>> = const { RefCell::new(None) };
-	/// The target folder of the transfer this thread writes, and its device.
-	static WRITING: RefCell<Option<(PathBuf, u64)>> = const { RefCell::new(None) };
+	/// The target folder of the transfer this thread writes, and its device; without one nothing is written.
+	static WRITING: RefCell<Option<(PathBuf, Option<u64>)>> = const { RefCell::new(None) };
 }
 
 /// Before every write of a copy: still the file system it began on? (An open file of a drive that is gone fails by
 /// itself; the next small one would be made in the empty mount point.)
 fn still_there(_len: usize) -> std::io::Result<()> {
 	WRITING.with_borrow(|w| match w {
-		Some((folder, dev)) if device(folder) != Some(*dev) => Err(std::io::Error::other("the target's drive is gone")),
+		Some((folder, dev)) if dev.is_none() || device(folder) != *dev => Err(std::io::Error::other("the target's drive is gone")),
 		_ => Ok(()),
 	})
 }
@@ -337,11 +337,12 @@ impl Desk {
 				if let Err(why) = self.check(t) {
 					tracing::warn!(folder = %t.folder.display(), ?why, "a copy cannot go on");
 					self.troubles.lock().unwrap().insert(key, why);
+					WRITING.set(Some((t.folder.clone(), None)));
 					// Not told: what follows is that it stands.
 					return hold(&s.id, held);
 				}
 				self.troubles.lock().unwrap().remove(&key);
-				WRITING.set(device(&t.folder).map(|d| (t.folder.clone(), d)));
+				WRITING.set(Some((t.folder.clone(), device(&t.folder))));
 			}
 			(State::Paused(why), t) => {
 				trouble = self.troubles.lock().unwrap().get(&key).copied();
@@ -367,7 +368,7 @@ impl Desk {
 }
 
 /// Stop the transfer this thread is about to go on with, before it writes: the core has no question for that, so it is
-/// paused, which it looks at before the next thing that comes in. (Should that be late, [`still_there`] refuses.)
+/// paused, which it looks at before the next thing that comes in. (Should that be late, [`still_there`] refuses the data.)
 fn hold(id: &str, held: &Weak<Mutex<Option<Transfers>>>) {
 	let until = Instant::now() + Duration::from_secs(2);
 	// The first report may come before the session's transfers are at hand.
@@ -487,13 +488,55 @@ mod tests {
 	fn a_write_after_the_drive_went_is_refused() {
 		let dir = std::env::temp_dir();
 		assert!(still_there(1).is_ok(), "nothing is known: received files");
-		WRITING.set(Some((dir.clone(), device(&dir).unwrap())));
+		WRITING.set(Some((dir.clone(), device(&dir))));
 		assert!(still_there(1).is_ok());
-		WRITING.set(Some((dir.clone(), device(&dir).unwrap() + 1)));
+		WRITING.set(Some((dir.clone(), device(&dir).map(|d| d + 1))));
 		assert!(still_there(1).is_err());
-		WRITING.set(Some((dir.join("no such folder"), 1)));
+		WRITING.set(Some((dir.join("no such folder"), Some(1))));
 		assert!(still_there(1).is_err());
+		WRITING.set(Some((dir.join("no such folder"), None)));
+		assert!(still_there(1).is_err(), "gone before its device was known");
 		WRITING.set(None);
+	}
+
+	/// The journal and the half file of an unfinished copy of the peer "ab" into `t`, as the core leaves them.
+	fn unfinished(desk: &Desk, id: &str, t: &Target) -> (PathBuf, PathBuf) {
+		unfinished_of(desk, "ab", id, t)
+	}
+
+	fn unfinished_of(desk: &Desk, peer: &str, id: &str, t: &Target) -> (PathBuf, PathBuf) {
+		use sha2::{Digest, Sha256};
+		let sum: String = Sha256::digest(format!("{peer}/{id}"))[..12].iter().map(|b| format!("{b:02x}")).collect();
+		let (log, part) = (desk.app.state_dir.join(format!("in-{sum}.log")), t.folder.join(format!(".pulsar-{sum}.part")));
+		let head = serde_json::json!({"head": {"peer": peer, "id": id, "name": "x", "root": t.folder}});
+		// (The name ends inside the last 16 bytes, where the core looks for the end.)
+		std::fs::write(&log, format!("{head}\n{{\"run\":1}}\n{{\"d\":[\"\u{418}\u{433}\u{440}\u{430}\",\"\u{418}\u{433}\u{440}\u{430}\"]}}\n")).unwrap();
+		std::fs::write(&part, b"half").unwrap();
+		let mut targets = desk.targets.lock().unwrap();
+		targets.insert(key(peer, id), t.clone());
+		desk.save(&targets);
+		(log, part)
+	}
+
+	fn status(id: &str, state: State) -> Status {
+		Status {
+			id: id.into(),
+			peer: "ab".into(),
+			outgoing: false,
+			name: "x".into(),
+			state,
+			files: 0,
+			bytes: 0,
+			files_total: None,
+			bytes_total: None,
+			bytes_per_s: 0,
+			current: String::new(),
+			problems: Vec::new(),
+			problem_count: 0,
+			links: 0,
+			saved_as: None,
+			confirmed: true,
+		}
 	}
 
 	#[test]
@@ -502,6 +545,27 @@ mod tests {
 		std::fs::remove_dir_all(dir.join("data/app/received")).unwrap();
 		assert_eq!(desk.choose("received"), Ok(None));
 		assert_eq!(desk.choose("received/none"), Err(Trouble::NoFolder));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The pause that stops a copy without its drive may come late, or not at all: nothing is written until then.
+	#[test]
+	fn a_copy_without_its_drive_writes_nothing_even_when_the_pause_is_late() {
+		let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let (dir, desk) = desk("late", Arc::new({
+			let there = there.clone();
+			move |_| there.load(std::sync::atomic::Ordering::SeqCst).then(|| Volume { mount: "/".into(), size: 1 })
+		}));
+		let t = desk.choose("data/homebrew").unwrap().unwrap();
+		unfinished(&desk, "a", &t);
+		there.store(false, std::sync::atomic::Ordering::SeqCst);
+		// (No transfers at hand: nobody pauses it.)
+		desk.status(1, status("a", State::Running), &Weak::new());
+		assert!(still_there(1).is_err());
+		there.store(true, std::sync::atomic::Ordering::SeqCst);
+		desk.status(1, status("a", State::Running), &Weak::new());
+		assert!(still_there(1).is_ok());
+		WRITING.set(None);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
