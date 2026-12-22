@@ -280,11 +280,12 @@ impl Desk {
 		if std::fs::canonicalize(&self.app.received).is_ok_and(|r| r == folder) {
 			return Ok(None);
 		}
+		// First what is there, then the checks: a drive that goes meanwhile is missed by them, or by [`Desk::check`] later.
+		let volume = (self.app.volume)(&folder);
 		if self.unplugged(&folder) {
 			return Err(Trouble::NoDrive);
 		}
 		writable(&folder)?;
-		let volume = (self.app.volume)(&folder);
 		Ok(Some(Target { folder, volume }))
 	}
 
@@ -501,6 +502,26 @@ mod tests {
 		std::fs::remove_dir_all(dir.join("data/app/received")).unwrap();
 		assert_eq!(desk.choose("received"), Ok(None));
 		assert_eq!(desk.choose("received/none"), Err(Trouble::NoFolder));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Pulled out while the folder is looked at: what is behind it is not taken for the drive.
+	#[test]
+	fn a_drive_that_goes_while_it_is_chosen_is_noticed() {
+		let asked = Arc::new(Mutex::new(0));
+		let (dir, desk) = desk("going", Arc::new({
+			let asked = asked.clone();
+			move |p: &Path| {
+				*asked.lock().unwrap() += 1;
+				let drive = p.ancestors().find(|a| a.ends_with("usb0")).filter(|_| *asked.lock().unwrap() == 1);
+				Some(Volume { mount: drive.unwrap_or(Path::new("/")).into(), size: 7 })
+			}
+		}));
+		match desk.choose("mnt/usb0/games") {
+			Err(Trouble::NoDrive) => {}
+			Ok(Some(t)) => assert_eq!(desk.check(&t), Err(Trouble::NoDrive), "{t:?}"),
+			t => panic!("{t:?}"),
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
