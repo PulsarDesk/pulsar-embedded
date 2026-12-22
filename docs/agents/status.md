@@ -79,7 +79,11 @@ which means `received`. Released versions cannot name a folder: their files go t
   empty mount point. If nothing could be found out about the file system at the start, some drive has to be there. (Only what the private folders are is looked up at most four times a second.) An empty note is
   `received`.
 - **Given up while the drive is out**: the core deletes the half file when the drive is back and the host starts, a device
-  connects or a copy begins (`transfer::sweep`). Not a half *small* file (up to 4 MiB, `.pulsar-*.tmp`): a core defect.
+  connects or a copy begins (`transfer::sweep`); half small files (up to 4 MiB, `.pulsar-*.tmp`) too.
+- **Cancelled and sent again**: a new transfer with a new id, so a new row. A copy that could not begin here leaves the
+  list when its device sends something of that name again: the host hears nothing more of the first one.
+- **An update compares**: files of equal size whose times prove nothing (always on FAT and exFAT) are read on both sides, and
+  no bytes move meanwhile. That is no hang; nothing here may stop a copy for standing still.
 - **After a restart** a download of a client goes on through `Config::restore`, which looks its path up again with all
   checks (the source's key is that path).
 - Tests: `crates/testhost/tests/engines.rs`. They need the PS5 recordings in `crates/pulsar-rtp/tests/data` and PASS
