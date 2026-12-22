@@ -25,7 +25,9 @@ pub(crate) struct CopyList {
 
 impl CopyList {
 	fn at(&self, copies: &[FileCopy]) -> usize {
-		copies.iter().position(|c| Some(c.key) == self.key).unwrap_or(self.sel).min(copies.len().saturating_sub(1))
+		// Opened just now: on what waits for an answer, if anything does.
+		let asks = || copies.iter().position(asks_here).filter(|_| self.key.is_none() && self.sel == 0);
+		copies.iter().position(|c| Some(c.key) == self.key).or_else(asks).unwrap_or(self.sel).min(copies.len().saturating_sub(1))
 	}
 
 	pub fn focus(&mut self, copies: &[FileCopy], i: usize) {
@@ -63,7 +65,8 @@ impl FileCopy {
 
 /// Why a copy stands, for the person at this console.
 fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
-	let paused = matches!(c.state, CopyState::Paused(_));
+	// (A copy that was not begun has no folder yet.)
+	let began = !c.folder.is_empty() && matches!(c.state, CopyState::Paused(_));
 	tr(
 		l,
 		match (r, c.outgoing) {
@@ -76,20 +79,30 @@ fn reason(l: Language, c: &FileCopy, r: CopyReason) -> &'static str {
 			(CopyReason::NoSpace, true) => "Not enough free space on the other device.",
 			(CopyReason::Disk, false) => "This PS5 could not save the files.",
 			(CopyReason::Disk, true) => "The other device could not save the files.",
-			(CopyReason::ReadOnly, _) => "Not copied: nothing can be saved in this folder of the PS5.",
-			(CopyReason::NoFolder, _) if paused => "The folder is gone. Put it back, then continue.",
-			(CopyReason::NoFolder, _) => "Not copied: this PS5 has no such folder.",
-			(CopyReason::NoDrive, _) if paused => "The drive is not connected. Connect it again, then continue.",
-			(CopyReason::NoDrive, _) => "Not copied: the drive is not connected.",
+			(CopyReason::ReadOnly, false) => "Nothing can be saved in this folder of the PS5.",
+			(CopyReason::ReadOnly, true) => "Nothing can be saved in that folder of the other device.",
+			(CopyReason::NoFolder, false) if began => "The folder is gone. Put it back, then continue.",
+			(CopyReason::NoFolder, false) => "This PS5 has no such folder.",
+			(CopyReason::NoFolder, true) => "The folder is not there on the other device.",
+			(CopyReason::NoDrive, false) => "The drive is not connected. Connect it again, then continue.",
+			(CopyReason::NoDrive, true) => "The drive is not connected to the other device. Connect it again, then continue.",
 			(CopyReason::Refused, _) => "The files were not accepted.",
 			(CopyReason::Busy, _) => "Too many copies at once. Try again later.",
 			(CopyReason::Gone, _) => "The files are not there any more.",
 			(CopyReason::Damaged, _) => "A part arrived damaged. Continue to copy it again.",
 			(CopyReason::Lost, _) => "Parts were lost on the way. Send it again.",
 			(CopyReason::PeerTooOld, _) => "The other device needs a newer Pulsar for this.",
+			(CopyReason::RelayLimit, _) => "The relay\u{2019}s data limit for copies is used up. Connect again, then continue.",
+			(CopyReason::SourceLost, false) => "The other device cannot reach the files any more.",
+			(CopyReason::SourceLost, true) => "The files cannot be reached any more. Choose them again.",
 			(CopyReason::Other, _) => "Something went wrong with the copy.",
 		},
 	)
+}
+
+/// Its question is for the user of this console.
+fn asks_here(c: &FileCopy) -> bool {
+	c.question.as_ref().is_some_and(|q| q.answer_here)
 }
 
 /// One line about how a copy is going.
@@ -97,7 +110,18 @@ pub(crate) fn status(l: Language, c: &FileCopy) -> String {
 	let files = |n: u64| trf(l, "{} files", &[&n.to_string()]);
 	let mut parts = Vec::new();
 	match c.state {
-		CopyState::Waiting => parts.push(tr(l, "Waiting for its turn").to_string()),
+		CopyState::Waiting => parts.push(
+			tr(
+				l,
+				match &c.question {
+					Some(q) if !q.answer_here => "The folder is already there. The other device is asked what to do.",
+					Some(_) if c.outgoing => "The folder is already on the other device. Choose what to do.",
+					Some(_) => "The folder is already on this PS5. Choose what to do.",
+					None => "Waiting for its turn",
+				},
+			)
+			.to_string(),
+		),
 		CopyState::Running => {
 			parts.push(match c.bytes_total {
 				Some(total) => trf(l, "{} of {}", &[&size(c.bytes), &size(total)]),
@@ -131,6 +155,7 @@ pub(crate) fn status(l: Language, c: &FileCopy) -> String {
 /// notifications (the app is not on screen) and the note over a stream.
 pub fn copy_notice(l: Language, c: &FileCopy) -> Option<String> {
 	match c.state {
+		CopyState::Waiting if asks_here(c) => Some(format!("{}: {}", c.name, status(l, c))),
 		CopyState::Running if !c.outgoing => Some(trf(l, "Receiving {}", &[&c.name])),
 		CopyState::Done if c.left_out > 0 => {
 			Some(format!("{} \u{00b7} {}", c.name, status(l, c)))
@@ -161,6 +186,8 @@ enum Choice {
 fn choices(c: &FileCopy) -> Vec<(Choice, &'static str, Btn)> {
 	let cancel = (Choice::Cancel, "Cancel the copy", Btn::Danger);
 	match c.state {
+		// (One for this user has a dialog of its own.)
+		CopyState::Waiting if c.question.is_some() => vec![cancel],
 		CopyState::Waiting | CopyState::Running if c.can_pause => vec![(Choice::Do(CopyAction::Pause), "Pause", Btn::Neutral), cancel],
 		CopyState::Waiting | CopyState::Running => vec![cancel],
 		// Without a connection it can only be given up.
@@ -189,7 +216,9 @@ impl Ui {
 			Ev::Nav(Dir::Up) => list.focus(&copies, at.saturating_sub(1)),
 			Ev::Nav(Dir::Down) => list.focus(&copies, (at + 1).min(copies.len().saturating_sub(1))),
 			Ev::Press(buttons::CROSS) => {
-				if let Some(c) = copies.get(at) {
+				if let Some(c) = copies.get(at).filter(|c| asks_here(c)) {
+					self.modal = Some(Modal::Dialog(question(l, c)));
+				} else if let Some(c) = copies.get(at) {
 					let rows: Vec<(&str, Btn)> = choices(c).iter().map(|(_, label, b)| (tr(l, label), *b)).collect();
 					let choices = choices(c).iter().map(|(c, ..)| *c).collect::<Vec<_>>();
 					let actions = choices
@@ -226,20 +255,72 @@ impl Ui {
 		}
 	}
 
+	/// Somebody has to say what happens to a folder that exists: on the home screen the question comes by itself, once.
+	/// (Never over a stream or another screen: the buttons are in use there. The list has it as long as it waits.)
+	pub(crate) fn ask_about_copies(&mut self) {
+		let copies = self.app.copies.clone();
+		let asks = |key: u64| copies.iter().any(|c| c.key == key && asks_here(c));
+		self.flow.asked.retain(|key| asks(*key));
+		// Answered or given up meanwhile.
+		if let Some(Modal::Dialog(d)) = &self.modal {
+			if matches!(d.kind, DialogKind::CopyQuestion { key } if !asks(key)) {
+				self.modal = None;
+				self.touched = true;
+			}
+		}
+		if self.screen() != Screen::Home {
+			return;
+		}
+		if let Some(c) = copies.iter().find(|c| asks_here(c) && !self.flow.asked.contains(&c.key)) {
+			self.flow.asked.push(c.key);
+			self.modal = Some(Modal::Dialog(question(self.lang(), c)));
+			self.touched = true;
+		}
+	}
+
+	/// The question's answer; its rows are those of [`question`].
+	pub(crate) fn copy_answer(&mut self, key: u64, row: usize) {
+		self.back_to_copies(key);
+		if let Some(what) = [CopyAction::Update, CopyAction::NewCopy, CopyAction::Cancel].get(row) {
+			self.act(Action::Copy { key, what: *what });
+		}
+	}
+
 	/// Copies with the streamed host that just ended or stopped show a note over the stream, as its messages do.
 	pub(crate) fn copies_changed(&mut self, old: &[FileCopy]) {
 		if !matches!(self.app.client, ClientState::Streaming(_)) {
 			return;
 		}
 		let l = self.lang();
-		let news = self.app.copies.iter().filter(|c| !c.hosting && matches!(c.state, CopyState::Done | CopyState::Failed(_) | CopyState::Paused(_)));
-		let news = news.filter(|c| old.iter().any(|o| o.key == c.key && o.state != c.state));
+		let asked = |c: &FileCopy| asks_here(c) && !old.iter().any(|o| o.key == c.key && asks_here(o));
+		let stands = |c: &FileCopy| !c.hosting && matches!(c.state, CopyState::Done | CopyState::Failed(_) | CopyState::Paused(_));
+		let news = self.app.copies.iter().filter(|c| asked(c) || stands(c) && old.iter().any(|o| o.key == c.key && o.state != c.state));
 		if let Some(text) = news.filter_map(|c| copy_notice(l, c)).next_back() {
 			self.stream.toast = Some((text, self.now + crate::stream::TOAST_MS));
 			self.stream.toast_from_host = false;
 			self.touched = true;
 		}
 	}
+}
+
+/// "The folder is there already": what updating does is said in full, as it cannot be undone. The focus is on the
+/// answer that changes nothing that is there.
+fn question(l: Language, c: &FileCopy) -> Dialog {
+	let folders = c.question.as_ref().map(|q| &q.folders[..]).unwrap_or_default();
+	let name = match folders {
+		[] => c.name.clone(),
+		[one] => one.clone(),
+		[first, more @ ..] => format!("{first} (+{})", more.len()),
+	};
+	let body = if c.outgoing {
+		"Updating replaces files on the other device that differ, also ones that are newer there (for example game saves). It deletes nothing."
+	} else {
+		"Updating replaces files on this PS5 that differ, also ones that are newer here (for example game saves). It deletes nothing."
+	};
+	let rows = [(tr(l, "Update the folder"), Btn::Neutral), (tr(l, "Make a new copy"), Btn::Neutral), (tr(l, "Cancel"), Btn::Neutral)];
+	let mut d = Dialog::new(DialogKind::CopyQuestion { key: c.key }, &trf(l, "{} is already there", &[&name]), tr(l, body), &rows);
+	d.focus = 1;
+	d
 }
 
 fn peer(l: Language, c: &FileCopy) -> String {
@@ -297,6 +378,7 @@ pub(crate) fn draw_copies(s: &mut Scene, list: &CopyList, app: &AppState) -> Opt
 			CopyState::Failed(_) => DANGER_FG,
 			CopyState::Paused(CopyReason::User) => MUTED,
 			CopyState::Paused(_) => WARN_FG,
+			_ if asks_here(c) => WARN_FG,
 			_ => MUTED,
 		};
 		let active = !matches!(c.state, CopyState::Done | CopyState::Failed(_));

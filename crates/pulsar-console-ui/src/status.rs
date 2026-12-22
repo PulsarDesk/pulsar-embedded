@@ -175,7 +175,7 @@ impl Ui {
 						},
 					)
 				} else {
-					reason.as_str()
+					tr(l, reason)
 				};
 				s.text_wrap(cx, reason_y, Face::Body, 32, MUTED, reason, 1200, 46, 2, true);
 

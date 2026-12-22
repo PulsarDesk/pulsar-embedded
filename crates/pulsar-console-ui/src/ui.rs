@@ -97,6 +97,8 @@ pub(crate) struct Flow {
 	pub update_step: (u8, u64),
 	/// The download's speed: the last sample (ms, bytes) and the smoothed rate in bytes/s (0 = none yet).
 	pub update_rate: (u64, u64, f32),
+	/// The copies whose question came up by itself.
+	pub asked: Vec<u64>,
 }
 
 /// Eased value that glides to a new target.
@@ -469,6 +471,11 @@ impl Ui {
 	/// What the rest of the app is doing; the UI never performs I/O itself. Call it whenever
 	/// something changed (calling it every frame is fine).
 	pub fn set_state(&mut self, state: &AppState) {
+		self.take_state(state);
+		self.ask_about_copies();
+	}
+
+	fn take_state(&mut self, state: &AppState) {
 		// How far the copies are changes several times a second: nothing to draw for it over a bare stream.
 		if state.copies != self.app.copies {
 			let old = std::mem::replace(&mut self.app.copies, state.copies.clone());

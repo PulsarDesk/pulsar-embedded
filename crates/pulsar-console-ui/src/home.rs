@@ -907,7 +907,8 @@ impl Ui {
 				session: Some(_), ..
 			} => tr(l, "A device is connected.").to_string(),
 			HostState::Running { id: None, .. } => {
-				tr(l, "Waiting for an ID from the relay\u{2026}").to_string()
+				let why = self.app.relay_trouble.map_or("Waiting for an ID from the relay\u{2026}", RelayTrouble::text);
+				tr(l, why).to_string()
 			}
 			HostState::Running { .. } => tr(l, "Enter this ID on the other device.").to_string(),
 		};

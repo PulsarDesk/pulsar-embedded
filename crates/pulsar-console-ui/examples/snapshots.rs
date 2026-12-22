@@ -337,6 +337,22 @@ fn main() {
 	rig.press(buttons::CROSS);
 	s.shot(&mut rig, "copies_cancel");
 	rig.press(buttons::CIRCLE);
+	rig.set(|st| {
+		let ask = |key, outgoing, answer_here| FileCopy {
+			key,
+			name: String::from("Elden Ring saves"),
+			peer: String::from("Alex\u{2019}s Laptop"),
+			hosting: true,
+			outgoing,
+			question: Some(CopyQuestion { folders: vec![String::from("Elden Ring saves")], answer_here }),
+			..FileCopy::default()
+		};
+		st.copies = std::sync::Arc::new(vec![ask(20, true, true), ask(21, false, false)]);
+	});
+	s.shot(&mut rig, "copies_waiting");
+	rig.press(buttons::CROSS);
+	s.shot(&mut rig, "copies_question");
+	rig.press(buttons::CIRCLE);
 	rig.set(|st| st.copies = Default::default());
 	s.shot(&mut rig, "copies_empty");
 	rig.press(buttons::CIRCLE);

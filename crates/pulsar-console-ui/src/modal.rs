@@ -86,6 +86,10 @@ pub(crate) enum DialogKind {
 	CancelCopy {
 		key: u64,
 	},
+	/// A folder that is copied exists at the target: update it, make a new copy, or cancel.
+	CopyQuestion {
+		key: u64,
+	},
 	/// Keep a host seen on the network.
 	SaveHost {
 		id: String,
@@ -347,6 +351,7 @@ impl Dialog {
 				| DialogKind::HostColor { .. }
 				| DialogKind::HostTools { .. }
 				| DialogKind::Copy { .. }
+				| DialogKind::CopyQuestion { .. }
 		)
 	}
 }
@@ -456,7 +461,7 @@ impl Ui {
 						}
 					}
 					Ev::Press(buttons::CIRCLE) => match d.kind {
-						DialogKind::Copy { key, .. } | DialogKind::CancelCopy { key } => self.back_to_copies(key),
+						DialogKind::Copy { key, .. } | DialogKind::CancelCopy { key } | DialogKind::CopyQuestion { key } => self.back_to_copies(key),
 						_ => self.modal = None,
 					},
 					_ => {}
@@ -675,6 +680,7 @@ impl Ui {
 					self.copy_choice(key, *action);
 				}
 			}
+			(DialogKind::CopyQuestion { key }, i) => self.copy_answer(key, i),
 			(DialogKind::CancelCopy { key }, i) => {
 				self.back_to_copies(key);
 				if i == 1 {
@@ -976,11 +982,15 @@ fn draw_licenses(s: &mut Scene, v: &Licenses) -> Option<FocusTarget> {
 }
 
 fn draw_list(s: &mut Scene, d: &Dialog) -> Option<FocusTarget> {
-	let w = 720;
+	// (That one has to be read in full before an answer.)
+	let long = matches!(d.kind, DialogKind::CopyQuestion { .. });
+	let w = if long { 960 } else { 720 };
 	let pad = 48;
 	let row_h = 84;
 	let n = d.buttons.len() as i32;
-	let h = pad + 44 + 46 + 36 + n * row_h + (n - 1) * 10 + pad;
+	let body = if long { s.fonts.wrap(Face::Body, T_BODY, &d.body, w - 2 * pad, 5) } else { Vec::new() };
+	let more = body.len() as i32 * 42 - if long { 26 } else { 0 };
+	let h = pad + 44 + 46 + more + 36 + n * row_h + (n - 1) * 10 + pad;
 	let r = R::new((SW - w) / 2, (SH - h) / 2, w, h);
 	panel(s, r);
 	s.text_fit(
@@ -992,16 +1002,13 @@ fn draw_list(s: &mut Scene, d: &Dialog) -> Option<FocusTarget> {
 		&d.title,
 		w - 2 * pad,
 	);
-	s.text_fit(
-		r.x + pad,
-		r.y + pad + 84,
-		Face::Body,
-		T_SMALL,
-		MUTED,
-		&d.body,
-		w - 2 * pad,
-	);
-	let mut y = r.y + pad + 44 + 46 + 36;
+	for (i, line) in body.iter().enumerate() {
+		s.text(r.x + pad, r.y + pad + 92 + i as i32 * 42, Face::Body, T_BODY, TEXT, line);
+	}
+	if !long {
+		s.text_fit(r.x + pad, r.y + pad + 84, Face::Body, T_SMALL, MUTED, &d.body, w - 2 * pad);
+	}
+	let mut y = r.y + pad + 44 + 46 + more + 36;
 	let mut out = None;
 	for (i, (label, style)) in d.buttons.iter().enumerate() {
 		let row = R::new(r.x + pad, y, w - 2 * pad, row_h);

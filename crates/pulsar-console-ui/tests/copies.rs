@@ -29,7 +29,7 @@ fn copy(key: u64, name: &str, state: CopyState) -> FileCopy {
 /// Every state a copy can be in.
 fn all() -> Vec<FileCopy> {
 	use CopyReason::*;
-	let reasons = [Cancelled, User, Connection, NoControl, NoSpace, Refused, ReadOnly, NoFolder, NoDrive, Busy, Disk, Gone, Damaged, Lost, PeerTooOld, Other];
+	let reasons = [Cancelled, User, Connection, NoControl, NoSpace, Refused, ReadOnly, NoFolder, NoDrive, Busy, Disk, Gone, Damaged, Lost, PeerTooOld, RelayLimit, SourceLost, Other];
 	let states = [CopyState::Running, CopyState::Waiting, CopyState::Done]
 		.into_iter()
 		.chain(reasons.map(CopyState::Paused))
@@ -41,7 +41,7 @@ fn all() -> Vec<FileCopy> {
 		.collect()
 }
 
-fn hosting() -> AppState {
+fn hosting_state() -> AppState {
 	let mut st = busy_state();
 	if let HostState::Running { session, .. } = &mut st.host {
 		*session = Some(HostSession { peer: "Laptop".into(), ..HostSession::default() });
@@ -61,7 +61,7 @@ fn open_from_tools(rig: &mut Rig, downs: usize) {
 
 #[test]
 fn pause_continue_cancel_and_remove() {
-	let mut st = hosting();
+	let mut st = hosting_state();
 	st.copies = Arc::new(vec![copy(7, "Big Game", CopyState::Running), copy(3, "Old", CopyState::Done)]);
 	let mut rig = Rig::checked(st);
 	rig.press(buttons::DOWN);
@@ -110,7 +110,7 @@ fn pause_continue_cancel_and_remove() {
 
 #[test]
 fn a_lost_connection_goes_on_by_itself_and_an_old_peer_cannot_pause() {
-	let mut st = hosting();
+	let mut st = hosting_state();
 	let old = FileCopy { can_pause: false, ..copy(2, "Old peer", CopyState::Running) };
 	st.copies = Arc::new(vec![FileCopy { can_pause: false, ..copy(1, "Lost", CopyState::Paused(CopyReason::Connection)) }, old]);
 	let mut rig = Rig::new(st);
@@ -144,11 +144,99 @@ fn copies_can_be_seen_with_nobody_connected() {
 	assert_eq!(rig.take(), vec![Action::HostNewPassword]);
 }
 
+fn asks(key: u64, name: &str, outgoing: bool, answer_here: bool) -> FileCopy {
+	let question = Some(CopyQuestion { folders: vec![name.into()], answer_here });
+	FileCopy { question, outgoing, bytes: 0, folder: String::new(), ..copy(key, name, CopyState::Waiting) }
+}
+
+/// A folder is there already, and the copy was started on this console: its three answers, for this console's host and
+/// for the host it is connected to.
+#[test]
+fn a_folder_that_exists_is_asked_about() {
+	for hosting in [true, false] {
+		let question = FileCopy { hosting, ..asks(7, "Saves", true, true) };
+		let mut st = hosting_state();
+		st.copies = Arc::new(vec![copy(9, "Other", CopyState::Running)]);
+		let mut rig = Rig::checked(st);
+		let ask = |rig: &mut Rig| rig.set(|s| s.copies = Arc::new(vec![copy(9, "Other", CopyState::Running), question.clone()]));
+		// It comes by itself on the home screen; the focus is on the answer that changes nothing.
+		ask(&mut rig);
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.take(), vec![Action::Copy { key: 7, what: CopyAction::NewCopy }]);
+		assert_eq!(rig.ui.screen(), Screen::Copies);
+		// Not told yet: Cross on its row opens it again.
+		rig.press(buttons::CROSS);
+		rig.press(buttons::UP);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.take(), vec![Action::Copy { key: 7, what: CopyAction::Update }]);
+		rig.press(buttons::CROSS);
+		rig.press(buttons::DOWN);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.take(), vec![Action::Copy { key: 7, what: CopyAction::Cancel }]);
+		// Circle answers nothing, and it does not come by itself again.
+		rig.press(buttons::CROSS);
+		rig.press(buttons::CIRCLE);
+		rig.press(buttons::CIRCLE);
+		rig.wait(1000);
+		ask(&mut rig);
+		assert_eq!((rig.ui.screen(), rig.take()), (Screen::Home, vec![]));
+		// The list opens on it. Answered or given up meanwhile, the question closes.
+		rig.press(buttons::DOWN);
+		open_from_tools(&mut rig, 3);
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		rig.set(|s| s.copies = Arc::new(vec![copy(7, "Saves", CopyState::Running)]));
+		assert_ne!(rig.ui.screen(), Screen::Dialog);
+	}
+}
+
+/// The other device started it: this console says so, and may only give it up.
+#[test]
+fn the_other_devices_question_is_only_shown() {
+	let mut st = hosting_state();
+	st.copies = Arc::new(vec![asks(7, "Saves", false, false)]);
+	let mut rig = Rig::checked(st);
+	rig.wait(1000);
+	assert_eq!(rig.ui.screen(), Screen::Home, "nothing to answer");
+	rig.press(buttons::DOWN);
+	open_from_tools(&mut rig, 3);
+	rig.press(buttons::CROSS);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![], "cancel asks first");
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::Copy { key: 7, what: CopyAction::Cancel }]);
+}
+
+/// Over a stream the buttons belong to the game: a note says it, and the menu's Files row has the question.
+#[test]
+fn a_question_does_not_take_the_controller_from_a_stream() {
+	let mut st = busy_state();
+	st.client = ClientState::Streaming(StreamStats::default());
+	let mut rig = Rig::new(st);
+	rig.wait(12_000);
+	assert_eq!(rig.ui.mode(), ViewMode::StreamOnly);
+	rig.set(|s| s.copies = Arc::new(vec![FileCopy { hosting: false, ..asks(7, "Saves", true, true) }]));
+	assert_eq!((rig.ui.screen(), rig.ui.mode()), (Screen::Stream, ViewMode::StreamWithOverlay));
+	rig.wait(12_000);
+	assert_eq!(rig.ui.mode(), ViewMode::StreamOnly);
+}
+
+/// The notifications of the console, when the app is not on screen.
+#[test]
+fn a_question_is_news_only_where_it_is_asked() {
+	let text = |c: &FileCopy| copy_notice(Language::English, c);
+	assert!(text(&asks(1, "Saves", true, true)).is_some_and(|t| t.contains("on the other device") && t.contains("Choose")));
+	assert!(text(&asks(1, "Saves", false, true)).is_some_and(|t| t.contains("on this PS5")));
+	assert_eq!(text(&asks(1, "Saves", false, false)), None);
+}
+
 /// Every line of the list exists in Turkish (the tables' own test holds the other languages to it).
 #[test]
 fn every_state_is_translated() {
 	i18n_record_misses();
-	let mut st = hosting();
+	let mut st = hosting_state();
 	st.settings.language = Language::Turkish;
 	st.copies = Arc::new(all());
 	let n = st.copies.len();
@@ -160,6 +248,18 @@ fn every_state_is_translated() {
 		assert_eq!(rig.ui.screen(), Screen::Dialog);
 		rig.press(buttons::CIRCLE);
 		rig.press(buttons::DOWN);
+	}
+	for q in [asks(900, "Copy q", true, true), asks(901, "Copy q", false, true), asks(902, "Copy q", false, false)] {
+		rig.set(|s| s.copies = Arc::new(vec![q.clone()]));
+		rig.press(buttons::CROSS);
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		rig.press(buttons::CIRCLE);
+	}
+	for trouble in [RelayTrouble::Throttled, RelayTrouble::Full] {
+		rig.set(|s| s.client = ClientState::Failed { reason: trouble.text().into() });
+		assert_eq!(rig.ui.screen(), Screen::Failed);
+		rig.press(buttons::CIRCLE);
+		rig.set(|s| s.client = ClientState::Idle);
 	}
 	rig.set(|s| s.copies = Arc::new(Vec::new()));
 	for c in all() {

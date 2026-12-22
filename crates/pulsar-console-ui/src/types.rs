@@ -1108,6 +1108,8 @@ pub struct AppState {
 	pub update: UpdateState,
 	/// The relay asks for a password (shown once per relay until the user signs in or says later).
 	pub relay_ask: Option<RelayAsk>,
+	/// Why the relay does not register this console's host just now. It is tried again.
+	pub relay_trouble: Option<RelayTrouble>,
 	/// Wrong two-factor codes sent to this console's host within a day, while the user should be told; 0: nothing.
 	pub wrong_codes: usize,
 	/// The relay checks of the last minutes, oldest first (for the relay details).
@@ -1317,6 +1319,25 @@ impl Received {
 	}
 }
 
+/// See [`AppState::relay_trouble`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayTrouble {
+	/// It checks no logins from this address for a while: too many failed.
+	Throttled,
+	/// It takes no more devices from this address.
+	Full,
+}
+
+impl RelayTrouble {
+	/// The text for the user, in English; the screens show it in their language.
+	pub fn text(self) -> &'static str {
+		match self {
+			RelayTrouble::Throttled => "Too many failed relay sign-ins from this network. Try again in a few minutes.",
+			RelayTrouble::Full => "The relay has too many devices from this network. Close Pulsar on one of them, or try again later.",
+		}
+	}
+}
+
 /// A file or folder on its way between this console and another device, or the end of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileCopy {
@@ -1331,6 +1352,8 @@ pub struct FileCopy {
 	/// With a device connected to this console's host; else with the host this console streams from.
 	pub hosting: bool,
 	pub state: CopyState,
+	/// Nothing is copied until somebody says what to do about a folder that exists (while [`CopyState::Waiting`]).
+	pub question: Option<CopyQuestion>,
 	pub files: u64,
 	pub bytes: u64,
 	/// `None` while the sender still counts.
@@ -1341,6 +1364,15 @@ pub struct FileCopy {
 	pub left_out: u64,
 	/// It can be paused and continued: the other device is connected, and its Pulsar is new enough.
 	pub can_pause: bool,
+}
+
+/// See [`FileCopy::question`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyQuestion {
+	/// The folders that are there already.
+	pub folders: Vec<String>,
+	/// The copy was started on this console, so it asks here; else the other device asks its user.
+	pub answer_here: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1363,7 +1395,7 @@ pub enum CopyReason {
 	NoControl,
 	NoSpace,
 	Refused,
-	/// The folder the other device chose here cannot be written to.
+	/// The target folder cannot be written to.
 	ReadOnly,
 	/// That folder is not there.
 	NoFolder,
@@ -1375,6 +1407,10 @@ pub enum CopyReason {
 	Damaged,
 	Lost,
 	PeerTooOld,
+	/// The relay lets no more copies through in this connection.
+	RelayLimit,
+	/// What was sent cannot be reached any more.
+	SourceLost,
 	Other,
 }
 
@@ -1384,6 +1420,9 @@ pub enum CopyAction {
 	Pause,
 	Resume,
 	Cancel,
+	/// Answers to [`FileCopy::question`]: change the folder that is there, or leave it and make another one.
+	Update,
+	NewCopy,
 	/// Off the list; for one that is over.
 	Remove,
 }
