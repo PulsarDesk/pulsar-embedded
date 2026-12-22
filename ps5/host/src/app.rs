@@ -2353,8 +2353,7 @@ impl Brain {
 						self.file_outcome(outcome);
 					}
 					ClientEvent::Data(DataMsg::FileEnd { id }) => {
-						let outcome = self.files.end(0, id);
-						self.file_outcome(outcome);
+						self.files.end(0, id);
 					}
 					ClientEvent::HostError(text) => {
 						log!("client: the host says: {text}");
@@ -3624,7 +3623,7 @@ impl Brain {
 			self.on_action(action);
 		}
 		if matches!(self.conn, Conn::Live { .. }) {
-			if let Some(why) = self.files.all_overdue() {
+			for (_, why) in self.files.overdue() {
 				self.file_outcome(crate::received::Outcome::Refused(why));
 			}
 		} else {

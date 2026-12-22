@@ -227,7 +227,8 @@ pub enum HostEvent {
 	Chat { session: u64, text: String },
 	/// Text the client put on this host's clipboard.
 	Clipboard { session: u64, text: String },
-	/// A file transfer message from the client (`FileBegin` / `FileChunk` / `FileEnd`).
+	/// A file transfer message from the client (`FileBegin` / `FileChunk` / `FileEnd`), as it came: pieces can be
+	/// missing, out of order, ahead of their start, or of a file whose start was refused.
 	File { session: u64, msg: pulsar_core::service::DataMsg },
 	/// Something went wrong that the user should see.
 	Error(String),

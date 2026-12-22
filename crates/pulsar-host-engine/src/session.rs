@@ -1006,31 +1006,14 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			}),
 			on_file: Box::new({
 				let (host, ctx, allowed) = (host.clone(), ctx.clone(), allowed.clone());
-				// Uploads that began with control. One that loses it half way gets no end: never reported as received.
-				// An id stays after its end: the last pieces may come in behind it.
-				let mut open = std::collections::HashSet::new();
+				// Read per message: a file that loses control half way lacks pieces, and one without a start is none.
+				// Not checked here that a piece has a start: datagrams change places, so it may come right behind.
 				move |msg: DataMsg| {
-					let take = match &msg {
-						DataMsg::FileBegin { id, .. } if allowed() => {
-							open.insert(*id);
-							true
-						}
-						DataMsg::FileBegin { .. } => {
-							tracing::info!(session = sid, "file refused: this client has no control");
-							crate::files::refuse_upload(&ctx.out);
-							false
-						}
-						DataMsg::FileEnd { id } => open.contains(id) && allowed(),
-						DataMsg::FileChunk { id, .. } => {
-							if !allowed() {
-								open.remove(id);
-							}
-							open.contains(id)
-						}
-						_ => false,
-					};
-					if take {
+					if allowed() {
 						(host.events)(HostEvent::File { session: sid, msg });
+					} else if matches!(msg, DataMsg::FileBegin { .. }) {
+						tracing::info!(session = sid, "file refused: this client has no control");
+						crate::files::refuse_upload(&ctx.out);
 					}
 				}
 			}),

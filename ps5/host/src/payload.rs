@@ -45,6 +45,12 @@ fn refuse_file(host: &std::sync::Weak<Mutex<Option<Host>>>, session: u64, why: &
 	}
 }
 
+fn save(config: &HostConfig) {
+	if let Err(e) = config.save() {
+		log!("the settings could not be saved: {e}");
+	}
+}
+
 fn group(id: u32) -> String {
 	format!("{:03} {:03} {:03}", id / 1_000_000, id / 1000 % 1000, id % 1000)
 }
@@ -131,11 +137,10 @@ struct Status {
 	address: Option<String>,
 	/// The relay refused registration for want of a password: `Some(wrong)`.
 	relay_auth: Option<bool>,
-	/// The chat with the connected device, the files it sent and the ones coming in.
+	/// The chat with the connected device and the files it sent.
 	chat: Vec<pulsar_console_ui::ChatLine>,
 	received: pulsar_console_ui::Received,
 	received_notices: crate::received::Notices,
-	files: crate::received::Incoming,
 	blocked: bool,
 }
 
@@ -251,6 +256,33 @@ struct HostManager {
 	rt: tokio::runtime::Handle,
 	/// The relay this console runs for its network (Settings › Network), and its task.
 	local_relay: Arc<Mutex<(pulsar_console_ui::LocalRelay, Option<tokio::task::JoinHandle<()>>)>>,
+	/// Saves the files clients send.
+	files: Arc<crate::received::Writer>,
+}
+
+/// What became of a file: a notification, the list on the screen, and for a refused one the sender.
+fn file_outcomes(
+	status: Arc<Mutex<Status>>,
+	current: crate::terminal::Current,
+	host: std::sync::Weak<Mutex<Option<Host>>>,
+) -> impl Fn(u64, crate::received::Outcome) + Send + 'static {
+	use crate::received::Outcome;
+	move |session, outcome| match outcome {
+		Outcome::Received(name) => {
+			let mut st = status.lock().unwrap();
+			let text = st.received_notices.received(&name);
+			st.received.add(name);
+			drop(st);
+			if let Some(text) = text {
+				toast(&current, &text);
+			}
+		}
+		Outcome::Refused(why) => {
+			toast(&current, &format!("Pulsar: {why}"));
+			refuse_file(&host, session, why);
+		}
+		Outcome::Going => {}
+	}
 }
 
 impl HostManager {
@@ -264,12 +296,15 @@ impl HostManager {
 
 impl HostManager {
 	fn events(&self) -> EventSink {
-		let (status, current, host) = (self.status.clone(), self.current.clone(), Arc::downgrade(&self.host));
+		let (status, current, files) = (self.status.clone(), self.current.clone(), self.files.clone());
 		Arc::new(move |ev: HostEvent| {
-			// Not the files: printing their pieces would cost far more than writing them (`received` logs each file).
-			if !matches!(ev, HostEvent::File { .. }) {
-				log!("{ev:?}");
-			}
+			// Straight to their thread, and not into the log: printing the pieces would cost far more than writing them
+			// (`received` logs each file).
+			let ev = match ev {
+				HostEvent::File { session, msg } => return files.file(session, msg),
+				ev => ev,
+			};
+			log!("{ev:?}");
 			// With the app on screen its home screen says all of this: no toasts over it.
 			let notify = |text: &str| toast(&current, text);
 			let mut st = status.lock().unwrap();
@@ -335,7 +370,7 @@ impl HostManager {
 					}
 				}
 				HostEvent::SessionEnded { session, .. } => {
-					st.files.forget(session);
+					files.left(session);
 					if st.session.as_ref().is_some_and(|(id, _)| *id == session) {
 						// The first watcher (if any) is the one shown now; it gets the stream when it asks again.
 						st.session = if st.others.is_empty() { None } else { Some(st.others.remove(0)) };
@@ -351,56 +386,6 @@ impl HostManager {
 				}
 				// No clipboard on a PS5: the text shows in the chat.
 				HostEvent::Clipboard { text, .. } => st.chat.push(pulsar_console_ui::ChatLine { mine: false, text }),
-				HostEvent::File { session, msg } => {
-					use crate::received::Outcome;
-					use pulsar_client_engine::pulsar_core::service::DataMsg;
-					let outcome = match msg {
-						DataMsg::FileBegin { id, name, size, chunks } => {
-							st.files.begin(session, id, &name, size, chunks, std::path::Path::new(DIR))
-						}
-						DataMsg::FileChunk { id, index, data } => st.files.chunk(session, id, index, &data),
-						DataMsg::FileEnd { id } => {
-							let outcome = st.files.end(session, id);
-							if st.files.waiting(session, id) {
-								// Some of its pieces are late, or lost.
-								let (status, current, host) = (status.clone(), current.clone(), host.clone());
-								tokio::spawn(async move {
-									loop {
-										tokio::time::sleep(crate::received::LATE).await;
-										let mut st = status.lock().unwrap();
-										let outcome = st.files.overdue(session, id);
-										if let Outcome::Refused(why) = outcome {
-											drop(st);
-											toast(&current, &format!("Pulsar: {why}"));
-											refuse_file(&host, session, why);
-											return;
-										}
-										if !st.files.waiting(session, id) {
-											return;
-										}
-									}
-								});
-							}
-							outcome
-						}
-						_ => Outcome::Going,
-					};
-					match outcome {
-						Outcome::Received(name) => {
-							if let Some(text) = st.received_notices.received(&name) {
-								notify(&text);
-							}
-							st.received.add(name);
-						}
-						Outcome::Refused(why) => {
-							notify(&format!("Pulsar: {why}"));
-							// After `status` is free: others take the host first.
-							drop(st);
-							refuse_file(&host, session, why);
-						}
-						Outcome::Going => {}
-					}
-				}
 				_ => {}
 			}
 		})
@@ -454,7 +439,7 @@ impl HostManager {
 		config.core.device_name = device_name();
 		log!("device name: {}", config.core.device_name);
 		apply_access(&mut config);
-		let _ = config.save();
+		save(&config);
 		// More devices than one: they all watch the same stream (one capture, one encode); the first one plays.
 		config.options.busy = pulsar_host_engine::BusyPolicy::Share;
 		// The app's hosting settings: the highest bitrate sent.
@@ -533,6 +518,7 @@ impl HostManager {
 		if let Some(host) = host {
 			host.stop().await;
 		}
+		self.files.finish(Duration::from_secs(5));
 		let mut st = self.status.lock().unwrap();
 		st.running = false;
 		st.starting = false;
@@ -641,7 +627,7 @@ impl HostControl for HostManager {
 		config.core.unattended_access = unattended;
 		config.core.connect_password = password.clone();
 		let totp = config.core.totp_secret.clone();
-		let _ = config.save();
+		save(&config);
 		let one_time = config.options.one_time_password;
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
 			host.set_access(unattended, &password, &totp);
@@ -667,7 +653,7 @@ impl HostControl for HostManager {
 	fn set_start_view_only(&self, on: bool) {
 		let mut config = HostConfig::load(DIR);
 		config.core.start_view_only = on;
-		let _ = config.save();
+		save(&config);
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
 			host.set_start_view_only(on);
 		}
@@ -678,7 +664,7 @@ impl HostControl for HostManager {
 		let mut config = HostConfig::load(DIR);
 		config.options.one_time_password = on;
 		let unattended = config.core.unattended_access;
-		let _ = config.save();
+		save(&config);
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
 			host.set_one_time_password(on && !unattended);
 		}
@@ -729,7 +715,7 @@ impl HostControl for HostManager {
 		config.core.network_mode = mode;
 		config.core.node_port = port;
 		config.core.port_mapping = mapping;
-		let _ = config.save();
+		save(&config);
 		log!("network: {mode:?}, port {port}, port mapping {mapping}");
 		self.restart();
 	}
@@ -737,7 +723,7 @@ impl HostControl for HostManager {
 	fn set_local_relay(&self, on: bool) {
 		let mut config = HostConfig::load(DIR);
 		config.core.use_local_relay = on;
-		let _ = config.save();
+		save(&config);
 		self.run_local_relay(on);
 		self.restart();
 	}
@@ -823,7 +809,7 @@ impl HostControl for HostManager {
 			return;
 		}
 		config.core.transmit_audio = audio;
-		let _ = config.save();
+		save(&config);
 		log!("hosting: sound {}", if audio { "on" } else { "off" });
 	}
 
@@ -881,7 +867,7 @@ impl HostControl for HostManager {
 	fn set_totp(&self, secret: Option<String>) {
 		let mut config = HostConfig::load(DIR);
 		config.core.totp_secret = secret.unwrap_or_default();
-		let _ = config.save();
+		save(&config);
 		let (unattended, password, totp) =
 			(config.core.unattended_access, config.core.connect_password.clone(), config.core.totp_secret.clone());
 		if let Some(host) = self.host.lock().unwrap().as_ref() {
@@ -923,7 +909,7 @@ impl HostControl for HostManager {
 			return;
 		}
 		config.core.relay = relay.to_string();
-		let _ = config.save();
+		save(&config);
 		log!("relay: {relay}");
 		self.restart();
 	}
@@ -1038,9 +1024,13 @@ async fn run(listener: TcpListener) -> Result<(), String> {
 	let quit = Arc::new(tokio::sync::Notify::new());
 	let _ = QUIT_SIGNAL.set(quit.clone());
 	let current: crate::terminal::Current = Arc::new(Mutex::new(None));
+	let status = Arc::new(Mutex::new(Status::default()));
+	let host = Arc::new(Mutex::new(None));
+	let files = crate::received::Writer::start(DIR.into(), file_outcomes(status.clone(), current.clone(), Arc::downgrade(&host)));
 	let manager = Arc::new(HostManager {
-		status: Arc::new(Mutex::new(Status::default())),
-		host: Arc::new(Mutex::new(None)),
+		files: Arc::new(files),
+		status,
+		host,
 		current: current.clone(),
 		rt: tokio::runtime::Handle::current(),
 		local_relay: Arc::new(Mutex::new((pulsar_console_ui::LocalRelay::Off, None))),
