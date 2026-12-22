@@ -16,6 +16,8 @@ ps5-avcap = { path = "../avcap" }
 pulsar-rtp = { path = "../../crates/pulsar-rtp" }
 pulsar-client-engine = { path = "../../crates/pulsar-client-engine" }
 pulsar-console-ui = { path = "../../crates/pulsar-console-ui" }
+# (The copies' folders and journals; the host itself runs on the console only.)
+pulsar-host-engine = { path = "../../crates/pulsar-host-engine" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
 serde_json = "1"
 # The host's two-factor secret.
@@ -35,7 +37,6 @@ sha2 = "0.10"
 # The console's half: capture, virtual controllers, the host engine on them.
 [target.'cfg(target_os = "freebsd")'.dependencies]
 ps5-input = { path = "../../crates/ps5-input", features = ["pulsar"] }
-pulsar-host-engine = { path = "../../crates/pulsar-host-engine" }
 # Settings › Network › Run a relay on this PS5 (the same relay the desktop app can run).
 pulsar-relay = { git = "https://github.com/PulsarDesk/relay" }
 # getifaddrs (the console's MAC addresses).

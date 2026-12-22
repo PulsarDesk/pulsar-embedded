@@ -13,6 +13,7 @@ fn copy(key: u64, name: &str, state: CopyState) -> FileCopy {
 		key,
 		name: name.into(),
 		peer: "Laptop".into(),
+		folder: "/data/homebrew".into(),
 		hosting: true,
 		state,
 		files: 1200,
@@ -28,7 +29,7 @@ fn copy(key: u64, name: &str, state: CopyState) -> FileCopy {
 /// Every state a copy can be in.
 fn all() -> Vec<FileCopy> {
 	use CopyReason::*;
-	let reasons = [Cancelled, User, Connection, NoControl, NoSpace, Refused, Busy, Disk, Gone, Damaged, Lost, PeerTooOld, Other];
+	let reasons = [Cancelled, User, Connection, NoControl, NoSpace, Refused, ReadOnly, NoFolder, NoDrive, Busy, Disk, Gone, Damaged, Lost, PeerTooOld, Other];
 	let states = [CopyState::Running, CopyState::Waiting, CopyState::Done]
 		.into_iter()
 		.chain(reasons.map(CopyState::Paused))
@@ -36,7 +37,7 @@ fn all() -> Vec<FileCopy> {
 	states
 		.flat_map(|s| [(s, true, false), (s, false, true)])
 		.enumerate()
-		.map(|(i, (state, hosting, outgoing))| FileCopy { hosting, outgoing, left_out: i as u64 % 2, ..copy(i as u64, &format!("Copy {i}"), state) })
+		.map(|(i, (state, hosting, outgoing))| FileCopy { hosting, outgoing, folder: if outgoing { String::new() } else { "/mnt/usb0".into() }, left_out: i as u64 % 2, ..copy(i as u64, &format!("Copy {i}"), state) })
 		.collect()
 }
 

@@ -261,7 +261,7 @@ struct HostManager {
 	copies: Arc<Copies>,
 }
 
-/// The host's transfers: into the received files, on the screens' list, and as notifications.
+/// The host's transfers: into the folder a client chose or the received files, on the screens' list, and as notifications.
 fn host_copies(
 	copies: &Arc<Copies>,
 	status: &Arc<Mutex<Status>>,
@@ -299,8 +299,10 @@ fn host_copies(
 	pulsar_host_engine::Copies {
 		state_dir: copies.state_dir(Side::Host),
 		received: copies.received_dir(),
+		drives: vec!["/mnt/usb".into(), "/mnt/ext".into()],
+		volume: Arc::new(pulsar_host_engine::volume_of),
 		on_start: Arc::new(move |session, peer, transfers| started.started(Side::Host, session, peer, name(session), transfers)),
-		on_status: Arc::new(move |session, s| status.status(Side::Host, session, s).into_iter().for_each(|n| news(session, n))),
+		on_status: Arc::new(move |session, s, place| status.status(Side::Host, session, s, place).into_iter().for_each(|n| news(session, n))),
 	}
 }
 
@@ -492,7 +494,7 @@ impl HostManager {
 		// (the session audio in the pad's headphones). No pad speaker, haptics or mic stream comes from the console.
 		let input_features = vec![pulsar_client_engine::pulsar_core::input::ds5::wire::FEAT_DS5.to_string()];
 		let backends = Backends { video: Arc::new(media.clone()), audio: Some(Arc::new(media)), input: Box::new(Ps5Input::new()), input_features };
-		// A client's file manager sees these folders; its game list is the installed games.
+		// A client's file manager sees these folders and copies into them (what the system mounted read-only refuses); its game list is the installed games.
 		let files = pulsar_host_engine::FsRoots(vec![
 			(String::from("data"), "/data".into()),
 			(String::from("user"), "/user".into()),

@@ -49,7 +49,7 @@ pub struct HostExtras {
 	/// Folders a client's file manager may browse and download from (`None` = no file manager).
 	pub files: Option<crate::files::FsRoots>,
 	/// Copying files and folders to and from the clients (`None` = no transfers).
-	pub copies: Option<crate::files::Copies>,
+	pub copies: Option<crate::copies::Copies>,
 	/// The games a client may list and start (`None` = none).
 	pub games: Option<Arc<dyn GameLibrary>>,
 	/// This host's picture for the clients' lists (a small PNG or JPEG, at most 14 KB).
@@ -141,7 +141,7 @@ pub(crate) struct HostShared {
 	/// Every accepted session's kick handle.
 	pub sessions: Mutex<HashMap<u64, Arc<Notify>>>,
 	pub files: Option<crate::files::FsRoots>,
-	pub copies: Option<crate::files::Copies>,
+	pub copies: Option<Arc<crate::copies::Desk>>,
 	pub games: Option<Arc<dyn GameLibrary>>,
 	/// See [`HostExtras::wake_info`].
 	pub wake_info: Option<WakeInfoFn>,
@@ -510,8 +510,8 @@ impl Host {
 			sessions: Mutex::new(HashMap::new()),
 			links: Mutex::new(HashMap::new()),
 			drop_filter: extras.drop_filter,
+			copies: extras.copies.map(|c| crate::copies::Desk::new(c, extras.files.clone())),
 			files: extras.files,
-			copies: extras.copies,
 			games: extras.games,
 			avatar: extras.avatar,
 			wake_info: extras.wake_info,
@@ -703,7 +703,7 @@ impl Host {
 			let ended = self.shared.revoke(keys);
 			tracing::info!(sessions = ended.len(), "pairing removed: ending the device's sessions");
 			if let Some(copies) = &self.shared.copies {
-				tokio::spawn(forget_copies(self.shared.clone(), copies.state_dir.clone(), keys.to_vec(), ended));
+				tokio::spawn(forget_copies(self.shared.clone(), copies.clone(), keys.to_vec(), ended));
 			}
 		})
 	}
@@ -802,7 +802,7 @@ impl Host {
 
 /// Nothing a removed device was copying goes on, whoever holds its key next: the half files and what is known of them go,
 /// once its sessions (stopped already, they lost control) let go of them.
-async fn forget_copies(shared: Arc<HostShared>, state_dir: std::path::PathBuf, keys: Vec<[u8; 32]>, sessions: Vec<u64>) {
+async fn forget_copies(shared: Arc<HostShared>, copies: Arc<crate::copies::Desk>, keys: Vec<[u8; 32]>, sessions: Vec<u64>) {
 	let until = tokio::time::Instant::now() + Duration::from_secs(10);
 	let open = || sessions.iter().any(|s| shared.sessions.lock().unwrap().contains_key(s));
 	while open() && tokio::time::Instant::now() < until {
@@ -810,7 +810,7 @@ async fn forget_copies(shared: Arc<HostShared>, state_dir: std::path::PathBuf, k
 	}
 	// The threads that write end a moment after their session.
 	tokio::time::sleep(Duration::from_secs(1)).await;
-	let _ = tokio::task::spawn_blocking(move || keys.iter().for_each(|k| pulsar_core::transfer::forget_peer(&state_dir, k))).await;
+	let _ = tokio::task::spawn_blocking(move || copies.forget(&keys)).await;
 }
 
 /// Run a host until the process ends: the simple entry point. Returns only when the host

@@ -1,8 +1,8 @@
 //! Files and folders on their way between this console and other devices (pulsar-core's `transfer`), for the screens
 //! and the notifications: with the devices connected to this console's host, and with the hosts it streams from.
 //!
-//! What comes in is saved in `received/` in the app's folder, folders with their structure, never over something that
-//! is there. What is needed to go on after a dropped connection, rest mode or a restart is in `transfers/`: apart for
+//! What comes in is saved in the folder a client chose in the file manager, else in `received/` in the app's folder:
+//! folders with their structure, never over something that is there. What is needed to go on after a dropped connection, rest mode or a restart is in `transfers/`: apart for
 //! the host and the client, and by the other device's key, so no device sees or finishes another one's copy.
 //!
 //! There is no limit on size or number: people copy whole games to their own console.
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pulsar_client_engine::pulsar_core::transfer::{self, Config, Peer, Reason, State, Status, Transfers};
+use pulsar_host_engine::{copies::stored_folder, journal, Place, Trouble};
 use pulsar_console_ui::{CopyAction, CopyReason, CopyState, FileCopy, Received};
 
 /// Copies shown. The ones under way come first; an old device sends a folder as thousands of single files.
@@ -103,10 +104,13 @@ impl Copies {
 		for side in [Side::Client, Side::Host] {
 			let state = copies.state_dir(side);
 			transfer::sweep(&state, KEPT);
+			let folder = stored_folder(&state);
 			for s in transfer::stored(&state) {
 				let why = if s.paused { CopyReason::User } else { CopyReason::Connection };
 				let peer = all.names.get(&s.peer).cloned().unwrap_or_default();
-				let copy = FileCopy { name: s.name, peer, outgoing: s.outgoing, state: CopyState::Paused(why), ..FileCopy::default() };
+				let folder = if s.outgoing { None } else { Some(folder(&s.peer, &s.id).unwrap_or_else(|| copies.received_dir())) };
+				let folder = shown(folder);
+				let copy = FileCopy { name: s.name, peer, folder, outgoing: s.outgoing, state: CopyState::Paused(why), ..FileCopy::default() };
 				all.add(side, &s.peer, &s.id, copy);
 			}
 		}
@@ -114,7 +118,7 @@ impl Copies {
 		Arc::new(copies)
 	}
 
-	/// Where received files go.
+	/// Where received files go that nobody chose a folder for.
 	pub fn received_dir(&self) -> PathBuf {
 		self.dir.join("received")
 	}
@@ -179,8 +183,8 @@ impl Copies {
 		all.shown = None;
 	}
 
-	/// How a copy is going. Called from its thread, a few times a second.
-	pub fn status(&self, side: Side, session: u64, s: Status) -> Vec<News> {
+	/// How a copy is going, and into which folder. Called from its thread, a few times a second.
+	pub fn status(&self, side: Side, session: u64, s: Status, place: Place) -> Vec<News> {
 		let mut all = self.all.lock().unwrap();
 		let all = &mut *all;
 		let at = (side, s.peer.clone(), s.id.clone());
@@ -196,11 +200,16 @@ impl Copies {
 		let single = !s.outgoing && live.is_some_and(|l| l.transfers.peer() != Peer::New);
 		let copy = FileCopy {
 			key: known.unwrap_or_default(),
-			name: s.name,
+			name: s.name.clone(),
 			peer: live.map(|l| l.name.clone()).or_else(|| all.names.get(&s.peer).cloned()).unwrap_or_default(),
+			folder: shown(place.folder),
 			outgoing: s.outgoing,
 			hosting: side == Side::Host,
-			state: state(s.state),
+			state: match (state(s.state), place.trouble) {
+				(CopyState::Paused(_), Some(t)) => CopyState::Paused(trouble(t)),
+				(CopyState::Failed(_), Some(t)) => CopyState::Failed(trouble(t)),
+				(state, _) => state,
+			},
 			files: s.files,
 			bytes: s.bytes,
 			files_total: s.files_total,
@@ -226,6 +235,10 @@ impl Copies {
 			e.session = Some(session);
 			all.over = all.over + e.over() as usize - was_over as usize;
 		}
+		// Its user reads why in the chat, each time it is tried: the transfer itself has only a general reason.
+		if let (Some(t), CopyState::Paused(_) | CopyState::Failed(_)) = (place.trouble, now) {
+			news.push(News::Tell(cannot_save(t, matches!(now, CopyState::Paused(_)))));
+		}
 		if before == Some(now) {
 			return news;
 		}
@@ -240,6 +253,9 @@ impl Copies {
 			let received = all.received.entry(side).or_default();
 			received.count += s.files.max(1) as usize;
 			received.last = Some(copy.name.clone());
+			// Windows has no such bit to send along, and the console starts nothing without it.
+			let state_dir = self.state_dir(side);
+			std::thread::spawn(move || journal::top_items(&state_dir, &s).iter().for_each(|p| executable(p)));
 			if single {
 				// One of many, perhaps: counted, and told now and then.
 				all.remove(key);
@@ -249,10 +265,6 @@ impl Copies {
 					news.push(News::Files(std::mem::take(&mut all.files.0), copy.name));
 				}
 				return news;
-			}
-			if let Some(path) = s.saved_as {
-				// Windows has no such bit to send along, and the console starts nothing without it.
-				std::thread::spawn(move || executable(&path));
 			}
 		}
 		if single {
@@ -359,7 +371,11 @@ impl Copies {
 		let received = self.received_dir();
 		config.accept = Arc::new(move |_| Ok(received.clone()));
 		let copies = self.clone();
-		config.on_status = Arc::new(move |s| copies.status(Side::Client, session, s).into_iter().for_each(&news));
+		let into = self.received_dir();
+		config.on_status = Arc::new(move |s| {
+			let folder = (!s.outgoing).then(|| into.clone());
+			copies.status(Side::Client, session, s, Place { folder, trouble: None }).into_iter().for_each(&news)
+		});
 		let copies = self.clone();
 		let on_session = Arc::new(move |s| match s {
 			Some((peer, transfers)) => copies.started(Side::Client, session, peer, name.clone(), transfers),
@@ -432,6 +448,29 @@ fn reason(r: Reason) -> CopyReason {
 	}
 }
 
+fn shown(folder: Option<PathBuf>) -> String {
+	folder.map(|f| f.display().to_string()).unwrap_or_default()
+}
+
+fn trouble(t: Trouble) -> CopyReason {
+	match t {
+		Trouble::ReadOnly => CopyReason::ReadOnly,
+		Trouble::NoFolder => CopyReason::NoFolder,
+		Trouble::NoDrive => CopyReason::NoDrive,
+	}
+}
+
+/// For the user whose copy does not go into the folder they chose (English, as below).
+fn cannot_save(t: Trouble, paused: bool) -> &'static str {
+	match (t, paused) {
+		(Trouble::ReadOnly, _) => "Not copied: nothing can be saved in this folder of the PS5. Choose another one.",
+		(Trouble::NoFolder, false) => "Not copied: the PS5 has no such folder. Choose another one.",
+		(Trouble::NoFolder, true) => "The copy stopped: its folder on the PS5 is gone. Put it back, then continue.",
+		(Trouble::NoDrive, false) => "Not copied: that drive is not connected to the PS5.",
+		(Trouble::NoDrive, true) => "The copy stopped: the drive is not connected to the PS5. Connect it again, then continue.",
+	}
+}
+
 /// For the user of an older Pulsar that sent a file (English, as everything a host says to its clients).
 fn not_received(why: CopyReason) -> &'static str {
 	match why {
@@ -500,7 +539,7 @@ mod tests {
 		let copies = Copies::new(&dir);
 		let mut news = Vec::new();
 		for state in [State::Waiting, State::Running, State::Running, State::Paused(Reason::Disconnected), State::Running, State::Done] {
-			news.extend(copies.status(Side::Host, 1, status("a", state)));
+			news.extend(copies.status(Side::Host, 1, status("a", state), Place::default()));
 			assert_eq!(copies.list().len(), 1);
 		}
 		let states: Vec<CopyState> = news.iter().map(|n| if let News::Copy(c) = n { c.state } else { panic!("{n:?}") }).collect();
@@ -517,9 +556,9 @@ mod tests {
 	fn the_list_is_bounded_and_never_drops_one_under_way() {
 		let dir = dir("bounded");
 		let copies = Copies::new(&dir);
-		copies.status(Side::Host, 1, status("first", State::Running));
+		copies.status(Side::Host, 1, status("first", State::Running), Place::default());
 		for i in 0..1000 {
-			copies.status(Side::Host, 1, status(&i.to_string(), State::Failed(Reason::DiskError)));
+			copies.status(Side::Host, 1, status(&i.to_string(), State::Failed(Reason::DiskError)), Place::default());
 		}
 		let list = copies.list();
 		assert_eq!(list.len(), SHOWN);
@@ -533,9 +572,9 @@ mod tests {
 	fn the_two_sides_and_other_devices_do_not_mix() {
 		let dir = dir("sides");
 		let copies = Copies::new(&dir);
-		copies.status(Side::Host, 1, status("a", State::Running));
-		copies.status(Side::Client, 1, status("a", State::Running));
-		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..status("a", State::Running) });
+		copies.status(Side::Host, 1, status("a", State::Running), Place::default());
+		copies.status(Side::Client, 1, status("a", State::Running), Place::default());
+		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..status("a", State::Running) }, Place::default());
 		assert_eq!(copies.list().len(), 3);
 		assert_ne!(copies.state_dir(Side::Host), copies.state_dir(Side::Client));
 		let _ = std::fs::remove_dir_all(&dir);
@@ -557,6 +596,24 @@ mod tests {
 		executable(&dir.join("game"));
 		let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
 		assert_eq!((mode(&game.join("eboot.bin")), mode(&outside)), (0o755, 0o644));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_copy_shows_its_folder_and_what_is_wrong_with_it() {
+		let dir = dir("place");
+		let copies = Copies::new(&dir);
+		let usb = |trouble| Place { folder: Some("/mnt/usb0/games".into()), trouble };
+		copies.status(Side::Host, 1, status("a", State::Running), usb(None));
+		assert_eq!(copies.list()[0].folder, "/mnt/usb0/games");
+		// The core's reason is a general one; the user of the other device reads this one in the chat, each time.
+		for _ in 0..2 {
+			let news = copies.status(Side::Host, 1, status("a", State::Paused(Reason::DiskError)), usb(Some(Trouble::NoDrive)));
+			assert!(matches!(news[0], News::Tell(t) if t.contains("drive is not connected")), "{news:?}");
+			assert_eq!(copies.list()[0].state, CopyState::Paused(CopyReason::NoDrive));
+		}
+		let news = copies.status(Side::Host, 1, status("b", State::Failed(Reason::Refused)), usb(Some(Trouble::ReadOnly)));
+		assert!(matches!(&news[..], [News::Tell(_), News::Copy(c)] if c.state == CopyState::Failed(CopyReason::ReadOnly)), "{news:?}");
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

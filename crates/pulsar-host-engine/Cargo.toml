@@ -14,6 +14,12 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# Reading pulsar-core's transfer journals (`journal.rs`).
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+# statfs / statvfs (`copies.rs`).
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
