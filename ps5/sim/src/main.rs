@@ -357,7 +357,8 @@ async fn main() {
 			paired: Mutex::new(value("--paired").and_then(|n| n.parse().ok()).unwrap_or(0)),
 			paired_blocked: AtomicBool::new(true),
 		});
-		let options = Options { dir, console_name: "PS5 (simulated)".to_string(), version: env!("CARGO_PKG_VERSION").to_string() };
+		let copies = pulsar_ps5_host::copies::Copies::new(&dir);
+		let options = Options { copies, dir, console_name: "PS5 (simulated)".to_string(), version: env!("CARGO_PKG_VERSION").to_string() };
 		tokio::spawn(app::run(current, events_rx, host, options));
 	}
 

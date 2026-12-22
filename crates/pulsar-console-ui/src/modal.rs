@@ -19,6 +19,8 @@ pub(crate) enum Modal {
 	Keyboard(Keyboard),
 	/// Settings › About › Open source licences.
 	Licenses(Licenses),
+	/// Files being copied.
+	Copies(crate::copies::CopyList),
 }
 
 /// The open-source components: (name, version, licence), from `licenses.txt` (`tools/licenses.py`).
@@ -73,6 +75,16 @@ pub(crate) enum DialogKind {
 		blocked: bool,
 		/// The devices that watch the shared stream: (session id, blocked), one row each after Disconnect.
 		watching: Vec<(u64, bool)>,
+		/// A row for the list of copies.
+		files: bool,
+	},
+	/// One copy of the list; its rows' actions, `None` for Cancel.
+	Copy {
+		key: u64,
+		actions: Vec<Option<CopyAction>>,
+	},
+	CancelCopy {
+		key: u64,
 	},
 	/// Keep a host seen on the network.
 	SaveHost {
@@ -178,8 +190,8 @@ impl Dialog {
 	}
 
 	/// Hosting: the connected device (message, block, disconnect), the devices watching its stream (give or take
-	/// each one's controls) and a new one-time password.
-	pub fn host_tools(l: Language, peer: Option<&str>, blocked: bool, watching: &[crate::types::HostWatcher]) -> Dialog {
+	/// each one's controls), the files being copied and a new one-time password.
+	pub fn host_tools(l: Language, peer: Option<&str>, blocked: bool, watching: &[crate::types::HostWatcher], files: bool) -> Dialog {
 		let watcher_rows: Vec<String> = watching
 			.iter()
 			.map(|w| format!("{} \u{00b7} {}", w.peer, tr(l, if w.blocked { "Give the controls back" } else { "Block its controls" })))
@@ -191,6 +203,9 @@ impl Dialog {
 			rows.push((tr(l, "Disconnect"), Btn::Danger));
 			rows.extend(watcher_rows.iter().map(|r| (r.as_str(), Btn::Neutral)));
 		}
+		if files {
+			rows.push((tr(l, "Files"), Btn::Neutral));
+		}
 		rows.push((tr(l, "New one-time password"), Btn::Neutral));
 		let title = match peer {
 			Some(p) => p.to_string(),
@@ -198,7 +213,7 @@ impl Dialog {
 		};
 		let body = if peer.is_some() { tr(l, "Connected to this PS5") } else { tr(l, "Nobody is connected.") };
 		let watching = if peer.is_some() { watching.iter().map(|w| (w.id, w.blocked)).collect() } else { Vec::new() };
-		Dialog::new(DialogKind::HostTools { session: peer.is_some(), blocked, watching }, &title, body, &rows)
+		Dialog::new(DialogKind::HostTools { session: peer.is_some(), blocked, watching, files }, &title, body, &rows)
 	}
 
 	/// A host seen on the network: what is known of it, and Save.
@@ -331,7 +346,7 @@ impl Dialog {
 				| DialogKind::HostIcon { .. }
 				| DialogKind::HostColor { .. }
 				| DialogKind::HostTools { .. }
-
+				| DialogKind::Copy { .. }
 		)
 	}
 }
@@ -440,10 +455,14 @@ impl Ui {
 							self.dialog_choice(kind, focus);
 						}
 					}
-					Ev::Press(buttons::CIRCLE) => self.modal = None,
+					Ev::Press(buttons::CIRCLE) => match d.kind {
+						DialogKind::Copy { key, .. } | DialogKind::CancelCopy { key } => self.back_to_copies(key),
+						_ => self.modal = None,
+					},
 					_ => {}
 				}
 			}
+			Modal::Copies(_) => self.copies_input(ev),
 			// Up / down a row, left / right (and L1 / R1) a page; Circle or Cross closes.
 			Modal::Licenses(v) => match ev {
 				Ev::Nav(Dir::Up) => v.top = v.top.saturating_sub(1),
@@ -649,7 +668,19 @@ impl Ui {
 				let (id, blocked) = watching[i - 3];
 				self.act(Action::HostBlockSession { id, blocked: !blocked });
 			}
+			(DialogKind::HostTools { session, watching, files: true, .. }, i) if i == if session { 3 + watching.len() } else { 0 } => self.open_copies(),
 			(DialogKind::HostTools { .. }, _) => self.act(Action::HostNewPassword),
+			(DialogKind::Copy { key, actions }, i) => {
+				if let Some(action) = actions.get(i) {
+					self.copy_choice(key, *action);
+				}
+			}
+			(DialogKind::CancelCopy { key }, i) => {
+				self.back_to_copies(key);
+				if i == 1 {
+					self.act(Action::Copy { key, what: CopyAction::Cancel });
+				}
+			}
 			(DialogKind::HostIcon { id }, i) => {
 				let name = self.app.saved.iter().find(|h| h.id == id).map(|h| h.name.clone()).unwrap_or_default();
 				let icon = crate::types::HostIcon::ALL[i.min(crate::types::HostIcon::ALL.len() - 1)];
@@ -740,6 +771,7 @@ impl Ui {
 			}
 			Modal::Picker(p) => draw_picker(s, p, self.now),
 			Modal::Licenses(v) => draw_licenses(s, v),
+			Modal::Copies(v) => crate::copies::draw_copies(s, v, &self.app),
 			Modal::Keyboard(kb) => {
 				// The keyboard is a screen of its own, not a card over the previous one.
 				s.background();

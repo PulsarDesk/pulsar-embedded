@@ -10,6 +10,7 @@ use pulsar_console_ui::{HostSession, HostState};
 use pulsar_host_engine::{Approval, ApprovalRequest, Approver, Backends, EventSink, Host, HostConfig, HostEvent, HostExtras};
 
 use crate::app::{HostControl, Options};
+use crate::copies::{Copies, News, Side};
 
 use crate::input::Ps5Input;
 use crate::media::Ps5Media;
@@ -137,10 +138,8 @@ struct Status {
 	address: Option<String>,
 	/// The relay refused registration for want of a password: `Some(wrong)`.
 	relay_auth: Option<bool>,
-	/// The chat with the connected device and the files it sent.
+	/// The chat with the connected device.
 	chat: Vec<pulsar_console_ui::ChatLine>,
-	received: pulsar_console_ui::Received,
-	received_notices: crate::received::Notices,
 	blocked: bool,
 	/// Wrong two-factor codes within a day, until the notice was closed in the app (it stays when the host stops).
 	wrong_codes: usize,
@@ -258,32 +257,50 @@ struct HostManager {
 	rt: tokio::runtime::Handle,
 	/// The relay this console runs for its network (Settings › Network), and its task.
 	local_relay: Arc<Mutex<(pulsar_console_ui::LocalRelay, Option<tokio::task::JoinHandle<()>>)>>,
-	/// Saves the files clients send.
-	files: Arc<crate::received::Writer>,
+	/// The files on their way.
+	copies: Arc<Copies>,
 }
 
-/// What became of a file: a notification, the list on the screen, and for a refused one the sender.
-fn file_outcomes(
-	status: Arc<Mutex<Status>>,
-	current: crate::terminal::Current,
+/// The host's transfers: into the received files, on the screens' list, and as notifications.
+fn host_copies(
+	copies: &Arc<Copies>,
+	status: &Arc<Mutex<Status>>,
+	current: &crate::terminal::Current,
 	host: std::sync::Weak<Mutex<Option<Host>>>,
-) -> impl Fn(u64, crate::received::Outcome) + Send + 'static {
-	use crate::received::Outcome;
-	move |session, outcome| match outcome {
-		Outcome::Received(name) => {
-			let mut st = status.lock().unwrap();
-			let text = st.received_notices.received(&name);
-			st.received.add(name);
-			drop(st);
-			if let Some(text) = text {
-				toast(&current, &text);
+) -> pulsar_host_engine::Copies {
+	let current = current.clone();
+	let news = move |session: u64, news: News| {
+		// In the language chosen in the app; "Auto" is only known to the app itself.
+		let language = || crate::app::load(std::path::Path::new(DIR)).0.language;
+		// (With the app on screen it shows its list instead.)
+		let away = || current.lock().unwrap().is_none();
+		match news {
+			News::Copy(c) => {
+				if let Some(text) = away().then(|| pulsar_console_ui::copy_notice(language(), &c)).flatten() {
+					toast(&current, &format!("Pulsar: {text}"));
+				}
 			}
+			News::Files(n, last) => {
+				if away() {
+					toast(&current, &format!("Pulsar: {}", pulsar_console_ui::received_notice(language(), n, &last)));
+				}
+			}
+			News::Tell(why) => refuse_file(&host, session, why),
 		}
-		Outcome::Refused(why) => {
-			toast(&current, &format!("Pulsar: {why}"));
-			refuse_file(&host, session, why);
-		}
-		Outcome::Going => {}
+	};
+	// (The session's own event came first, with the name; a later one is told as it comes.)
+	let shown = status.clone();
+	let name = move |session: u64| {
+		let st = shown.lock().unwrap();
+		let mut all = st.session.iter().chain(&st.others);
+		all.find(|(id, _)| *id == session).map(|(_, s)| s.peer.clone()).unwrap_or_default()
+	};
+	let (started, status) = (copies.clone(), copies.clone());
+	pulsar_host_engine::Copies {
+		state_dir: copies.state_dir(Side::Host),
+		received: copies.received_dir(),
+		on_start: Arc::new(move |session, peer, transfers| started.started(Side::Host, session, peer, name(session), transfers)),
+		on_status: Arc::new(move |session, s| status.status(Side::Host, session, s).into_iter().for_each(|n| news(session, n))),
 	}
 }
 
@@ -298,14 +315,8 @@ impl HostManager {
 
 impl HostManager {
 	fn events(&self) -> EventSink {
-		let (status, current, files) = (self.status.clone(), self.current.clone(), self.files.clone());
+		let (status, current, copies) = (self.status.clone(), self.current.clone(), self.copies.clone());
 		Arc::new(move |ev: HostEvent| {
-			// Straight to their thread, and not into the log: printing the pieces would cost far more than writing them
-			// (`received` logs each file).
-			let ev = match ev {
-				HostEvent::File { session, msg } => return files.file(session, msg),
-				ev => ev,
-			};
 			log!("{ev:?}");
 			// With the app on screen its home screen says all of this: no toasts over it.
 			let notify = |text: &str| toast(&current, text);
@@ -348,17 +359,19 @@ impl HostManager {
 					};
 					notify(&format!("Pulsar: {name} connected{how}"));
 					// `blocked`: "Start new connections without control"; the host tools give the controls.
+					copies.named(Side::Host, peer.session, &name);
 					let entry = (peer.session, HostSession { peer: name, view_only: peer.view_only, blocked: peer.blocked, ..HostSession::default() });
 					if st.session.is_some() {
 						st.others.push(entry);
 					} else {
 						st.session = Some(entry);
 						st.chat.clear();
-						st.received = Default::default();
+						copies.reset_received(Side::Host);
 						st.blocked = peer.blocked;
 					}
 				}
 				HostEvent::PeerName { session, name } => {
+					copies.named(Side::Host, session, &name);
 					let all = &mut *st;
 					if let Some((_, s)) = all.session.iter_mut().chain(all.others.iter_mut()).find(|(id, _)| *id == session) {
 						s.peer = name;
@@ -372,7 +385,7 @@ impl HostManager {
 					}
 				}
 				HostEvent::SessionEnded { session, .. } => {
-					files.left(session);
+					copies.ended(Side::Host, session);
 					if st.session.as_ref().is_some_and(|(id, _)| *id == session) {
 						// The first watcher (if any) is the one shown now; it gets the stream when it asks again.
 						st.session = if st.others.is_empty() { None } else { Some(st.others.remove(0)) };
@@ -438,7 +451,7 @@ impl HostManager {
 		})
 	}
 
-	async fn start_now(status: Arc<Mutex<Status>>, slot: Arc<Mutex<Option<Host>>>, events: EventSink, approver: Approver) {
+	async fn start_now(status: Arc<Mutex<Status>>, slot: Arc<Mutex<Option<Host>>>, events: EventSink, approver: Approver, copies: pulsar_host_engine::Copies) {
 		let mut config = HostConfig::load(DIR);
 		if let Some((password, code)) = status.lock().unwrap().relay_creds.take() {
 			config.relay_password = Some(password);
@@ -499,6 +512,7 @@ impl HostManager {
 		let extras = HostExtras {
 			approver: Some(approver),
 			files: Some(files),
+			copies: Some(copies),
 			games: Some(Arc::new(Ps5Games { library: crate::games::Library::new(), avatar: avatar.clone() })),
 			avatar,
 			// Trusted clients learn how to wake the console from rest mode (`crate::wake`).
@@ -526,7 +540,6 @@ impl HostManager {
 		if let Some(host) = host {
 			host.stop().await;
 		}
-		self.files.finish(Duration::from_secs(5));
 		let mut st = self.status.lock().unwrap();
 		st.running = false;
 		st.starting = false;
@@ -587,7 +600,7 @@ impl HostControl for HostManager {
 			st.starting = true;
 			st.failed = None;
 		}
-		self.rt.spawn(Self::start_now(self.status.clone(), self.host.clone(), self.events(), self.approver()));
+		self.rt.spawn(Self::start_now(self.status.clone(), self.host.clone(), self.events(), self.approver(), host_copies(&self.copies, &self.status, &self.current, Arc::downgrade(&self.host))));
 	}
 
 	fn stop(&self) {
@@ -813,10 +826,6 @@ impl HostControl for HostManager {
 		self.status.lock().unwrap().chat.clone()
 	}
 
-	fn received(&self) -> pulsar_console_ui::Received {
-		self.status.lock().unwrap().received.clone()
-	}
-
 	fn set_hosting(&self, max_mbps: u32, audio: bool) {
 		let mut config = HostConfig::load(DIR);
 		if config.core.transmit_audio == audio {
@@ -916,9 +925,27 @@ impl HostControl for HostManager {
 				}
 				n
 			}
-			(None, Some(k)) => pairing::forget(DIR, k) as usize,
-			(None, None) => pairing::forget_all(DIR),
+			(None, key) => {
+				// What they were copying goes along (a running host sees to that itself).
+				match key {
+					Some(k) => self.copies.forget_peer(k),
+					None => pairing::paired_devices(DIR).iter().for_each(|d| self.copies.forget_peer(&d.key)),
+				}
+				match key {
+					Some(k) => pairing::forget(DIR, k) as usize,
+					None => pairing::forget_all(DIR),
+				}
+			}
 		};
+		// Off the list once the sessions are over, which may take a while.
+		let copies = self.copies.clone();
+		self.rt.spawn(async move {
+			for secs in [2, 12] {
+				tokio::time::sleep(Duration::from_secs(secs)).await;
+				let copies = copies.clone();
+				let _ = tokio::task::spawn_blocking(move || copies.forgotten()).await;
+			}
+		});
 		log!("paired devices forgotten: {n}");
 	}
 
@@ -992,12 +1019,13 @@ impl HostManager {
 		}
 		let old = self.host.lock().unwrap().take();
 		let (status, slot, events, approver) = (self.status.clone(), self.host.clone(), self.events(), self.approver());
+		let copies = host_copies(&self.copies, &self.status, &self.current, Arc::downgrade(&self.host));
 		self.rt.spawn(async move {
 			// The old host first: it holds the node's port.
 			if let Some(old) = old {
 				old.stop().await;
 			}
-			Self::start_now(status, slot, events, approver).await;
+			Self::start_now(status, slot, events, approver, copies).await;
 		});
 	}
 }
@@ -1045,9 +1073,9 @@ async fn run(listener: TcpListener) -> Result<(), String> {
 	let current: crate::terminal::Current = Arc::new(Mutex::new(None));
 	let status = Arc::new(Mutex::new(Status::default()));
 	let host = Arc::new(Mutex::new(None));
-	let files = crate::received::Writer::start(DIR.into(), file_outcomes(status.clone(), current.clone(), Arc::downgrade(&host)));
+	let copies = Copies::new(std::path::Path::new(DIR));
 	let manager = Arc::new(HostManager {
-		files: Arc::new(files),
+		copies: copies.clone(),
 		status,
 		host,
 		current: current.clone(),
@@ -1079,7 +1107,7 @@ async fn run(listener: TcpListener) -> Result<(), String> {
 		log!("demo mode ({DIR}/demo holds 1): the app shows the test pattern and the demo stream");
 		tokio::spawn(crate::demo::run(current, events_rx))
 	} else {
-		let options = Options { dir: DIR.into(), console_name: device_name(), version: env!("CARGO_PKG_VERSION").to_string() };
+		let options = Options { dir: DIR.into(), console_name: device_name(), version: env!("CARGO_PKG_VERSION").to_string(), copies };
 		tokio::spawn(crate::app::run(current, events_rx, manager.clone(), options))
 	};
 	quit.notified().await;

@@ -3,12 +3,13 @@
 //! it — over real UDP sockets on loopback, through pulsar-core's encrypted sessions.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pulsar_client_engine::pulsar_core::service::media;
+use pulsar_client_engine::pulsar_core::{self, transfer::{self, Reason, Source, State, Status, Transfers}};
 use pulsar_client_engine::pulsar_core::service::InputEvent;
 use pulsar_client_engine::pulsar_core::{Config, NetworkMode};
 use pulsar_client_engine::{
@@ -79,6 +80,90 @@ struct RigOptions {
 	files: Option<pulsar_host_engine::FsRoots>,
 	/// `HostExtras::games`.
 	games: Option<Arc<dyn pulsar_host_engine::GameLibrary>>,
+	/// `HostExtras::copies`, into `Rig::dir` (see `HostCopies`).
+	copies: Option<HostCopies>,
+}
+
+/// The host's transfers as an app sees them.
+#[derive(Clone, Default)]
+struct HostCopies {
+	transfers: Arc<Mutex<HashMap<u64, Transfers>>>,
+	status: Arc<Mutex<Vec<Status>>>,
+}
+
+impl HostCopies {
+	fn extras(&self, dir: &Path) -> pulsar_host_engine::Copies {
+		let (transfers, status) = (self.transfers.clone(), self.status.clone());
+		pulsar_host_engine::Copies {
+			state_dir: dir.join("host-transfers"),
+			received: dir.join("received"),
+			on_start: Arc::new(move |s, _, t| drop(transfers.lock().unwrap().insert(s, t))),
+			on_status: Arc::new(move |_, s| status.lock().unwrap().push(s)),
+		}
+	}
+
+	fn has(&self, f: impl Fn(&Status) -> bool) -> bool {
+		self.status.lock().unwrap().iter().any(f)
+	}
+}
+
+/// The client's.
+#[derive(Clone, Default)]
+struct ClientCopies {
+	transfers: Arc<Mutex<Option<Transfers>>>,
+	status: Arc<Mutex<Vec<Status>>>,
+}
+
+impl ClientCopies {
+	fn params(&self, dir: &Path) -> pulsar_client_engine::Copies {
+		let (transfers, status, into) = (self.transfers.clone(), self.status.clone(), dir.join("client-received"));
+		let mut config = pulsar_core::transfer::Config::new(dir.join("client-transfers"));
+		config.accept = Arc::new(move |_| Ok(into.clone()));
+		config.on_status = Arc::new(move |s| status.lock().unwrap().push(s));
+		pulsar_client_engine::Copies { config, on_session: Arc::new(move |s| *transfers.lock().unwrap() = s.map(|s| s.1)) }
+	}
+
+	fn get(&self) -> Transfers {
+		self.transfers.lock().unwrap().clone().expect("a session with transfers")
+	}
+
+	fn has(&self, f: impl Fn(&Status) -> bool) -> bool {
+		self.status.lock().unwrap().iter().any(f)
+	}
+}
+
+/// A game folder: nested, an empty file and folder, names in other scripts, and `mb` MB in one file.
+fn game(dir: &Path, mb: usize) -> PathBuf {
+	let game = dir.join("Game");
+	std::fs::create_dir_all(game.join("data/sub")).unwrap();
+	std::fs::create_dir_all(game.join("empty")).unwrap();
+	std::fs::write(game.join("zero"), b"").unwrap();
+	std::fs::write(game.join("data/O\u{308}zel \u{442}\u{435}\u{441}\u{442}.txt"), b"names").unwrap();
+	for i in 0..200 {
+		std::fs::write(game.join(format!("data/sub/{i}.bin")), vec![i as u8; 1000 + i]).unwrap();
+	}
+	let big: Vec<u8> = (0..mb << 20).map(|i| (i / 7 + i / 4099) as u8).collect();
+	std::fs::write(game.join("big.pak"), big).unwrap();
+	game
+}
+
+/// Every path below a folder with its bytes (`None`: a folder).
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+	let mut out = std::collections::BTreeMap::new();
+	let mut left = vec![dir.to_path_buf()];
+	while let Some(d) = left.pop() {
+		for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+			let p = e.path();
+			let name = p.strip_prefix(dir).unwrap().to_path_buf();
+			if p.is_dir() {
+				left.push(p);
+				out.insert(name, None);
+			} else {
+				out.insert(name, Some(std::fs::read(&p).unwrap()));
+			}
+		}
+	}
+	out
 }
 
 impl RigOptions {
@@ -98,6 +183,7 @@ impl RigOptions {
 			wake: None,
 			files: None,
 			games: None,
+			copies: None,
 		}
 	}
 }
@@ -164,7 +250,7 @@ async fn rig_in(o: RigOptions, relay_addr: String, dir: PathBuf) -> Option<Rig> 
 		}))
 	});
 	let wake_info = o.wake.map(|w| -> pulsar_host_engine::WakeInfoFn { Arc::new(move || Some(w.clone())) });
-	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, wake_info, files: o.files, games: o.games, ..HostExtras::default() })
+	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, wake_info, files: o.files, games: o.games, copies: o.copies.map(|c| c.extras(&dir)), ..HostExtras::default() })
 		.await
 		.unwrap();
 	host.wait_registered(Duration::from_secs(5)).await.expect("the host registers with the local relay");
@@ -895,7 +981,9 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 	o.start_view_only = true;
 	o.files = Some(pulsar_host_engine::FsRoots(vec![(String::from("d"), folder.clone())], Vec::new()));
 	o.games = Some(games.clone());
+	o.copies = Some(HostCopies::default());
 	let Some(rig) = rig(o).await else { return };
+	let upload = rig.dir.join("received/up");
 	let rec = Rec::default();
 	let mut p = rig.params();
 	p.password = rig.host.one_time_password();
@@ -915,7 +1003,7 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 	let listed = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FsEntries { entries, .. }) if entries.iter().any(|e| e.name == "save.bin"));
 	let refused = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FsEntries { entries, .. }) if entries.iter().any(|e| e.sentinel));
 	let content = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FileChunk { .. }));
-	let took = || rig.host_events().iter().any(|e| matches!(e, HostEvent::Clipboard { .. } | HostEvent::File { .. }));
+	let took = || rig.host_events().iter().any(|e| matches!(e, HostEvent::Clipboard { .. })) || upload.exists();
 
 	ask(1);
 	tokio::time::sleep(Duration::from_millis(300)).await;
@@ -939,14 +1027,7 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 	finish(2);
 	until("the files", Duration::from_secs(5), || rec.has_event(listed) && rec.has_event(content)).await;
 	until("the upload and the clipboard", Duration::from_secs(5), || {
-		let ev = rig.host_events();
-		ev.iter().any(|e| matches!(e, HostEvent::Clipboard { .. })) && ev.iter().any(|e| matches!(e, HostEvent::File { msg: DataMsg::FileEnd { id: 2 }, .. }))
-	})
-	.await;
-	// A piece that its file's end overtook still counts.
-	client.send_data(DataMsg::FileChunk { id: 2, index: 9, data: vec![3] });
-	until("the late piece", Duration::from_secs(5), || {
-		rig.host_events().iter().any(|e| matches!(e, HostEvent::File { msg: DataMsg::FileChunk { id: 2, index: 9, .. }, .. }))
+		rig.host_events().iter().any(|e| matches!(e, HostEvent::Clipboard { .. })) && std::fs::read(&upload).is_ok_and(|d| d == [1, 2])
 	})
 	.await;
 	client.disconnect().await;
@@ -954,35 +1035,221 @@ async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing
 	let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// An upload next to a stream: the picture does not suffer. (Pieces are not sent again when one is lost, so the client
-/// sends no faster than the host takes them.) `COPY_MB`: the size (4).
+/// A folder comes in next to a stream: the picture does not suffer. `COPY_MB`: the size (16).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_stream_goes_on_while_a_file_comes_in() {
-	use pulsar_client_engine::pulsar_core::service::DataMsg;
-	let mb: usize = std::env::var("COPY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
-	let chunks = (mb << 20) / 2048;
-	let Some(rig) = rig(RigOptions::new(Codec::H264)).await else { return };
-	let rec = Rec::default();
-	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
+async fn the_stream_goes_on_while_a_folder_comes_in() {
+	let mb: usize = std::env::var("COPY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+	let mut o = RigOptions::new(Codec::H264);
+	o.copies = Some(HostCopies::default());
+	let Some(rig) = rig(o).await else { return };
+	let from = game(&rig.dir.join("from"), mb);
+	let (rec, copies) = (Rec::default(), ClientCopies::default());
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
 	until("frames", Duration::from_secs(10), || rec.frames() >= 60).await;
-	let arrived = || rig.events.lock().unwrap().iter().filter(|e| matches!(e, HostEvent::File { msg: DataMsg::FileChunk { .. }, .. })).count();
+	let handles = || std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
 
-	let (t0, before) = (Instant::now(), rec.frames());
-	client.send_data(DataMsg::FileBegin { id: 1, name: "up".into(), size: (mb << 20) as u64, chunks: chunks as u32 });
-	for i in 0..chunks {
-		client.send_data(DataMsg::FileChunk { id: 1, index: i as u32, data: vec![5; 2048] });
-		if i % 64 == 63 {
-			until("the pieces", Duration::from_secs(5), || arrived() + 64 > i).await;
-		}
+	let (t0, before, open) = (Instant::now(), rec.frames(), handles());
+	copies.get().send(vec![Source::path(&from)], "");
+	let mut most = 0;
+	while !copies.has(|s| s.state == State::Done) {
+		assert!(t0.elapsed() < Duration::from_secs(300), "the copy does not end: {:?}", copies.status.lock().unwrap().last());
+		most = most.max(handles());
+		tokio::time::sleep(Duration::from_millis(5)).await;
 	}
-	client.send_data(DataMsg::FileEnd { id: 1 });
-	until("the last piece", Duration::from_secs(5), || arrived() == chunks).await;
+	let copied = t0.elapsed();
 	tokio::time::sleep(Duration::from_secs(2).saturating_sub(t0.elapsed())).await;
 	let (took, frames, stats) = (t0.elapsed(), rec.frames() - before, client.stats());
 	client.disconnect().await;
 	let fps = frames as f64 / took.as_secs_f64();
-	println!("{mb} MB next to {fps:.1} frames a second");
+	println!("{mb} MB in {:.1} s next to {fps:.1} frames a second, {} more handles", copied.as_secs_f64(), most.saturating_sub(open));
 	assert!(fps > 45.0 && stats.frames_dropped == 0, "{fps:.1} of 60 frames a second: {stats:?}");
+	// (Both ends are in this process.)
+	assert!(most <= open + 40, "{open} open files grew to {most}");
+	assert!(tree(&from) == tree(&rig.dir.join("received/Game")), "the folder arrived as it is");
+	rig.host.stop().await;
+}
+
+/// The console slept, or the app went: the host is new, the client connects again, and the copy goes on from where it
+/// was, into the same folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_goes_on_after_the_host_went_away() {
+	let host = HostCopies::default();
+	let options = || {
+		let mut o = RigOptions::new(Codec::H264);
+		o.copies = Some(host.clone());
+		o
+	};
+	let Some(mut rig) = rig(options()).await else { return };
+	let from = game(&rig.dir.join("from"), 60);
+	let copies = ClientCopies::default();
+	let mut id = String::new();
+	for round in 0..2 {
+		let mut p = rig.params();
+		p.copies = Some(copies.params(&rig.dir));
+		let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+		if round == 0 {
+			id = copies.get().send(vec![Source::path(&from)], "");
+			until("some of it", Duration::from_secs(60), || host.has(|s| s.bytes > 20 << 20)).await;
+			host.transfers.lock().unwrap().clear();
+			rig = restart(rig, options()).await;
+			until("it says so", Duration::from_secs(20), || {
+				host.status.lock().unwrap().last().is_some_and(|s| s.state == State::Paused(Reason::Disconnected))
+			})
+			.await;
+			client.disconnect().await;
+			assert_eq!(transfer::stored(&rig.dir.join("host-transfers")).len(), 1);
+			host.status.lock().unwrap().clear();
+			copies.status.lock().unwrap().clear();
+		} else {
+			// By itself.
+			until("the rest", Duration::from_secs(120), || host.has(|s| s.state == State::Done)).await;
+			let first = host.status.lock().unwrap().iter().find(|s| s.state == State::Running && s.bytes > 0).cloned().unwrap();
+			assert!(first.bytes > 10 << 20, "it started over: {first:?}");
+			assert_eq!(first.id, id);
+			client.disconnect().await;
+		}
+	}
+	assert!(tree(&from) == tree(&rig.dir.join("received/Game")));
+	assert_eq!(std::fs::read_dir(rig.dir.join("received")).unwrap().count(), 1, "no second folder, no rest");
+	rig.host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_control_or_the_pairing_away_stops_a_copy() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let from = game(&rig.dir.join("from"), 400);
+	let (rec, copies) = (Rec::default(), ClientCopies::default());
+	let mut p = rig.params();
+	p.password = rig.host.one_time_password();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("paired", Duration::from_secs(5), || rec.has_event(|e| matches!(e, ClientEvent::Data(DataMsg::PairResult { paired: true, .. })))).await;
+	let session = started(&rig)[0].session;
+	let id = copies.get().send(vec![Source::path(&from)], "");
+	let received = || host.status.lock().unwrap().last().map_or(0, |s| s.bytes);
+	until("it runs", Duration::from_secs(60), || received() > 5 << 20).await;
+
+	rig.host.set_blocked(session, true);
+	until("it stops", Duration::from_secs(3), || host.has(|s| s.state == State::Paused(Reason::NoControl))).await;
+	let at = received();
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert_eq!(received(), at, "nothing comes without control");
+	until("its user hears why", Duration::from_secs(5), || copies.has(|s| s.state == State::Paused(Reason::NoControl))).await;
+
+	host.status.lock().unwrap().clear();
+	rig.host.set_blocked(session, false);
+	copies.get().resume(&id);
+	until("it goes on", Duration::from_secs(10), || host.has(|s| s.state == State::Running && s.bytes > at)).await;
+
+	let state = rig.dir.join("host-transfers");
+	assert_eq!(transfer::stored(&state).len(), 1);
+	assert_eq!(rig.host.forget_paired(None), 1);
+	until("the state is gone", Duration::from_secs(15), || transfer::stored(&state).is_empty()).await;
+	let rest: Vec<_> = std::fs::read_dir(rig.dir.join("received")).unwrap().flatten().map(|e| e.file_name()).collect();
+	assert_eq!(rest, ["Game"], "no half file is left");
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+/// What a client may fetch, where it may write, and a host that sends a folder on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copies_keep_to_the_shared_folders() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	game(&shared, 1);
+	std::fs::create_dir_all(shared.join("Game/secret")).unwrap();
+	std::fs::write(shared.join("Game/secret/key"), b"key").unwrap();
+	std::fs::create_dir_all(shared.join("other")).unwrap();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec!["secret".into()]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let into = rig.dir.join("fetched");
+	let t = copies.get();
+	let over = |id: &str| copies.status.lock().unwrap().iter().rev().find(|s| s.id == id && matches!(s.state, State::Done | State::Failed(_))).cloned();
+
+	let id = t.fetch("d/Game", &into);
+	until("the folder", Duration::from_secs(60), || over(&id).is_some()).await;
+	assert_eq!(over(&id).unwrap().state, State::Done);
+	let mut want = tree(&shared.join("Game"));
+	want.retain(|p, _| !p.starts_with("secret"));
+	assert!(tree(&into.join("Game")) == want, "all but what is hidden");
+	for path in ["d/Game/secret", "d/Game/secret/key", "d/../Game", "/etc/passwd", "x/Game", ""] {
+		let id = t.fetch(path, &into);
+		until(path, Duration::from_secs(20), || over(&id).is_some()).await;
+		assert_eq!(over(&id).unwrap().state, State::Failed(Reason::NotFound), "{path}");
+	}
+
+	// Named folders outside the received ones are not written to.
+	let one = rig.dir.join("one.txt");
+	std::fs::write(&one, b"1").unwrap();
+	for dest in ["d/other", "../..", "/tmp", ""] {
+		let id = t.send(vec![Source::path(&one)], dest);
+		until(dest, Duration::from_secs(20), || over(&id).is_some()).await;
+	}
+	let names: Vec<_> = tree(&rig.dir.join("received")).into_keys().collect();
+	assert_eq!(names.len(), 4, "never over one that is there: {names:?}");
+	assert!(tree(&shared.join("other")).is_empty());
+
+	// The other way round: this is what a PS5 in the client's place gets.
+	let session = started(&rig)[0].session;
+	let sender = host.transfers.lock().unwrap()[&session].clone();
+	let id = sender.send(vec![Source::path(shared.join("Game"))], "");
+	until("the host's folder", Duration::from_secs(60), || over(&id).is_some()).await;
+	assert!(tree(&shared.join("Game")) == tree(&rig.dir.join("client-received/Game")));
+	drop((t, sender));
+	client.disconnect().await;
+	until("the transfers are let go", Duration::from_secs(5), || copies.transfers.lock().unwrap().is_none()).await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
+/// A client without the transfers (`ConnectParams::copies`), as every Pulsar before them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_client_still_copies_single_files() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let rec = Rec::default();
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(rec.clone())).await.unwrap();
+	for (id, name) in [(1, "../../up.bin"), (2, "up.bin")] {
+		client.send_data(DataMsg::FileBegin { id, name: name.into(), size: 5000, chunks: 3 });
+		for (i, len) in [(0, 2048), (1, 2048), (2, 904)] {
+			client.send_data(DataMsg::FileChunk { id, index: i, data: vec![id as u8; len] });
+		}
+		client.send_data(DataMsg::FileEnd { id });
+	}
+	// One that lacks a piece.
+	client.send_data(DataMsg::FileBegin { id: 3, name: "hole".into(), size: 5000, chunks: 3 });
+	client.send_data(DataMsg::FileEnd { id: 3 });
+	until("the files", Duration::from_secs(10), || tree(&rig.dir.join("received")).values().filter(|d| d.as_ref().is_some_and(|d| d.len() == 5000)).count() == 2).await;
+	until("the hole", Duration::from_secs(20), || host.has(|s| s.name == "hole" && s.state == State::Failed(Reason::Incomplete))).await;
+	assert_eq!(tree(&rig.dir.join("received")).len(), 2);
+
+	// And gets one.
+	let one = rig.dir.join("one.txt");
+	std::fs::write(&one, b"one").unwrap();
+	let sender = host.transfers.lock().unwrap().values().next().unwrap().clone();
+	sender.send(vec![Source::path(&one)], "");
+	until("the host's file", Duration::from_secs(20), || rec.has_event(|e| matches!(e, ClientEvent::Data(DataMsg::FileChunk { data, .. }) if data == b"one"))).await;
+	let id = sender.send(vec![Source::path(&rig.dir)], "");
+	until("a folder cannot", Duration::from_secs(20), || host.has(|s| s.id == id && s.state == State::Failed(Reason::PeerTooOld))).await;
+	drop(sender);
+	client.disconnect().await;
 	rig.host.stop().await;
 }
 

@@ -14,6 +14,7 @@ use pulsar_client_engine::{
 	button, AudioFrame, Client, ClientConfig, ClientError, ClientEvent, Codec, ConnectParams, EndReason, GamepadKind, GamepadState, MediaSink, Target,
 	VideoFrame,
 };
+use crate::copies::{Copies, News, Side};
 use pulsar_console_ui::{Language, LanHost, PairedDevice, 
 	buttons, Action, AppState, ClientState, CodecPref, FpsPref, HostState, PadState, Resolution, SavedHost, SettingChange, Settings, StreamStats, Ui,
 	ViewMode,
@@ -110,12 +111,9 @@ pub trait HostControl: Send + Sync + 'static {
 		0
 	}
 	fn wrong_codes_seen(&self) {}
-	/// The chat with the connected device and the files it sent (this session).
+	/// The chat with the connected device (this session).
 	fn chat(&self) -> Vec<pulsar_console_ui::ChatLine> {
 		Vec::new()
-	}
-	fn received(&self) -> pulsar_console_ui::Received {
-		Default::default()
 	}
 	/// The highest bitrate sent (Mbit/s, 0 = automatic) and whether the sound goes along; for the next session.
 	fn set_hosting(&self, _max_mbps: u32, _audio: bool) {}
@@ -188,6 +186,8 @@ pub struct Options {
 	pub dir: PathBuf,
 	pub console_name: String,
 	pub version: String,
+	/// The files on their way, with this console's host too.
+	pub copies: Arc<Copies>,
 }
 
 // --- what is kept on disk --------------------------------------------------------------------------------------
@@ -701,9 +701,12 @@ impl MediaSink for TermSink {
 enum Msg {
 	Connected(u64, Result<Client, ClientError>),
 	Client(u64, ClientEvent),
+	/// What an attempt's host should know about its files.
+	Copy(u64, &'static str),
 	/// Split screen: the second pane's session came up (or not), and its events.
 	SplitConnected(u64, Result<Client, ClientError>),
 	SplitClient(u64, ClientEvent),
+	SplitCopy(u64, &'static str),
 	/// Time to try the lost session again (the attempt it was scheduled in).
 	Reconnect(u64),
 }
@@ -1139,8 +1142,6 @@ struct Brain {
 	launch: Option<String>,
 	/// The session's chat and the files the host sent (shown in the stream menu).
 	chat: Vec<pulsar_console_ui::ChatLine>,
-	received: pulsar_console_ui::Received,
-	files: crate::received::Incoming,
 	/// The relay asked this client for a password (`Some(wrong)`), from a connection attempt.
 	client_relay_ask: Option<bool>,
 	relay_watch: Arc<RelayWatch>,
@@ -1308,21 +1309,16 @@ fn error_text(e: &ClientError) -> String {
 }
 
 impl Brain {
-	/// A file the streamed host sends was refused: the host reads why in the chat.
-	fn file_outcome(&mut self, outcome: crate::received::Outcome) {
-		use crate::received::Outcome;
-		match outcome {
-			Outcome::Received(name) => {
-				log!("client: received a file: {name}");
-				self.received.add(name);
+	/// The transfers of a connect to the host `id`; an old host is told in the chat what did not arrive.
+	fn client_copies(&self, id: &str, tell: impl Fn(&'static str) -> Msg + Send + Sync + 'static) -> pulsar_client_engine::Copies {
+		let name = self.saved.iter().find(|h| h.id == id).map(|h| h.name.clone()).filter(|n| !n.is_empty());
+		let tx = self.tx.clone();
+		self.opts.copies.client(name.unwrap_or_else(|| group(id)), move |news| {
+			// (The screens show the rest.)
+			if let News::Tell(why) = news {
+				let _ = tx.send(tell(why));
 			}
-			Outcome::Refused(why) => {
-				if let Conn::Live { client, .. } = &self.conn {
-					client.send_data(DataMsg::Chat(why.into()));
-				}
-			}
-			Outcome::Going => {}
-		}
+		})
 	}
 
 	fn now_ms(&self) -> u64 {
@@ -1375,9 +1371,11 @@ impl Brain {
 			},
 			relay_history: self.relay_watch.history.lock().unwrap().clone(),
 			chat: self.chat.clone(),
-			received: self.received.clone(),
+			received: self.opts.copies.received(Side::Client),
+			copies: self.opts.copies.list(),
+			received_dir: self.opts.copies.received_dir().display().to_string(),
 			host_chat: self.host.chat(),
-			host_received: self.host.received(),
+			host_received: self.opts.copies.received(Side::Host),
 			local_relay: self.host.local_relay(),
 			split: self.split_info(),
 			session_settings: if self.split_on() { self.session_settings_of(self.menu_pane()) } else { None },
@@ -1506,6 +1504,7 @@ impl Brain {
 		// Speed: no parity to wait for; a lost frame is repaired instead.
 		params.fec = s.quality != pulsar_console_ui::QualityPref::Speed;
 		let config = self.client_config();
+		params.copies = Some(self.client_copies(&target.id, move |why| Msg::Copy(attempt, why)));
 		let shared = Arc::new(Shared::default());
 		// The HDR flag and the sound's channels the sink reads (a restream changes them).
 		shared.hdr.store(params.hdr10, Ordering::Relaxed);
@@ -1672,6 +1671,7 @@ impl Brain {
 			CodecPref::H264 => Some(Codec::H264),
 		};
 		params.game_mode = true;
+		params.copies = Some(self.client_copies(&id, move |why| Msg::SplitCopy(attempt, why)));
 		if self.h264_hosts.contains(&id) {
 			params.codec = Some(Codec::H264);
 		}
@@ -2163,6 +2163,18 @@ impl Brain {
 					}
 				}
 			}
+			Msg::Copy(attempt, why) => {
+				if let Conn::Live { client, .. } = &self.conn {
+					if attempt == self.attempt {
+						client.send_data(DataMsg::Chat(why.into()));
+					}
+				}
+			}
+			Msg::SplitCopy(attempt, why) => {
+				if let Some(client) = self.splits.iter().find(|s| s.attempt == attempt).and_then(|s| s.client.as_ref()) {
+					client.send_data(DataMsg::Chat(why.into()));
+				}
+			}
 			Msg::SplitClient(attempt, event) => {
 				let Some(pane) = self.splits.iter().find(|s| s.attempt == attempt).map(|s| s.pane) else {
 					return;
@@ -2350,17 +2362,6 @@ impl Brain {
 						log!("client: chat from the host ({} chars)", text.len());
 						self.chat.push(pulsar_console_ui::ChatLine { mine: false, text });
 					}
-					ClientEvent::Data(DataMsg::FileBegin { id, name, size, chunks }) => {
-						let outcome = self.files.begin(0, id, &name, size, chunks, &self.opts.dir);
-						self.file_outcome(outcome);
-					}
-					ClientEvent::Data(DataMsg::FileChunk { id, index, data }) => {
-						let outcome = self.files.chunk(0, id, index, &data);
-						self.file_outcome(outcome);
-					}
-					ClientEvent::Data(DataMsg::FileEnd { id }) => {
-						self.files.end(0, id);
-					}
 					ClientEvent::HostError(text) => {
 						log!("client: the host says: {text}");
 						self.host_error = Some(text);
@@ -2437,7 +2438,7 @@ impl Brain {
 					self.display_sel = 0;
 				}
 				self.chat.clear();
-				self.received = Default::default();
+				self.opts.copies.reset_received(Side::Client);
 				// A saved host's password goes along unless one was typed.
 				let password = password.or_else(|| self.saved.iter().find(|h| h.id == id).and_then(|h| h.password.clone()));
 				self.target = Attempt { id, password: password.unwrap_or_default(), totp: String::new(), save };
@@ -2473,6 +2474,7 @@ impl Brain {
 			}
 			Action::HostStart => self.host.start(),
 			Action::HostStop => self.host.stop(),
+			Action::Copy { key, what } => self.opts.copies.act(key, what),
 			Action::AllowIncoming(id) => self.host.answer(id, true, false),
 			Action::AllowIncomingViewOnly(id) => self.host.answer(id, true, true),
 			Action::DenyIncoming(id) => self.host.answer(id, false, false),
@@ -3629,13 +3631,6 @@ impl Brain {
 		for action in self.ui.take_actions() {
 			self.on_action(action);
 		}
-		if matches!(self.conn, Conn::Live { .. }) {
-			for (_, why) in self.files.overdue() {
-				self.file_outcome(crate::received::Outcome::Refused(why));
-			}
-		} else {
-			self.files.forget(0);
-		}
 		if self.paired_at.elapsed() >= Duration::from_secs(3) {
 			self.paired = self.host.paired_devices();
 			self.settings.relay_signed_in = self.host.relay_signed_in()
@@ -3743,8 +3738,6 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 		pending_splits: (0, Vec::new()),
 		split_shown: [0; 4],
 		chat: Vec::new(),
-		received: Default::default(),
-		files: crate::received::Incoming::default(),
 		client_relay_ask: None,
 		relay_watch: watch_relay(effective_relay(&settings)),
 		menu_fx: MenuFx::default(),

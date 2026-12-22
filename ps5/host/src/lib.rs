@@ -19,6 +19,7 @@ macro_rules! log {
 pub mod app;
 pub mod approvals;
 pub mod avatar;
+pub mod copies;
 pub mod demo;
 pub mod ds5;
 pub mod games;
@@ -28,7 +29,6 @@ pub mod hevc_refs;
 pub mod logging;
 pub mod opus;
 pub mod protocol;
-pub mod received;
 pub mod remote_ui;
 pub mod sps;
 pub mod terminal;

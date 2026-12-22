@@ -32,7 +32,7 @@ const MENU_MS: u64 = 160;
 /// How long the session's first hint (menu, leave) stays.
 pub(crate) const HINT_MS: u64 = 7000;
 /// How long a chat message from the host stays on the stream.
-const TOAST_MS: u64 = 6000;
+pub(crate) const TOAST_MS: u64 = 6000;
 
 /// The menu's rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +187,8 @@ pub(crate) struct StreamUi {
 	/// Chat messages seen; the latest one from the host and until when it shows.
 	pub chat_seen: usize,
 	pub toast: Option<(String, u64)>,
+	/// It is a message from the host, not a note of this app.
+	pub toast_from_host: bool,
 }
 
 impl StreamUi {
@@ -211,6 +213,7 @@ impl Ui {
 		if self.app.chat.len() > self.stream.chat_seen {
 			if let Some(line) = self.app.chat.last().filter(|l| !l.mine) {
 				self.stream.toast = Some((line.text.clone(), now + TOAST_MS));
+				self.stream.toast_from_host = true;
 			}
 			self.stream.chat_seen = self.app.chat.len();
 		}
@@ -348,7 +351,7 @@ impl Ui {
 						kb.max_len = 500;
 						self.modal = Some(crate::modal::Modal::Keyboard(kb));
 					}
-					MRow::Files => {}
+					MRow::Files => self.open_copies(),
 					// The split screen set-up (the layout first when it is off).
 					MRow::Split => {
 						if self.app.split.layout == 0 {
@@ -689,9 +692,9 @@ impl Ui {
 			s.text_c(r.cx(), base(r.y, r.h, 24), Face::Body, 24, WARN_FG, label);
 		}
 
-		// A message from the host, at the top.
+		// A message from the host, or a note about a copy, at the top.
 		if let Some((text, _)) = &self.stream.toast {
-			let label = format!("{}: {}", tr(l, "Host"), text);
+			let label = if self.stream.toast_from_host { format!("{}: {}", tr(l, "Host"), text) } else { text.clone() };
 			let label = s.fonts.fit(Face::Strong, 28, &label, SW - 400);
 			let w = s.measure(Face::Strong, 28, &label);
 			let r = R::new((SW - w - 64) / 2, 130, w + 64, 64);
@@ -962,11 +965,14 @@ impl Ui {
 					value_row(s, "Split screen", &value, if st.split != 0 { TEXT } else { MUTED });
 				}
 				MRow::Files => {
-					let value = match &self.app.received.last {
-						Some(name) => format!("{} \u{00b7} {}", self.app.received.count, name),
-						None => tr(l, "None").to_string(),
+					// The one on its way, else the last that came.
+					let going = self.app.copies.iter().find(|c| !c.hosting && c.state == CopyState::Running);
+					let value = match (going, &self.app.received.last) {
+						(Some(c), _) => format!("{} \u{00b7} {}", c.name, c.percent().unwrap_or_else(|| crate::copies::size(c.bytes))),
+						(None, Some(name)) => format!("{} \u{00b7} {}", self.app.received.count, name),
+						(None, None) => tr(l, "None").to_string(),
 					};
-					value_row(s, "Received files", &value, MUTED);
+					value_row(s, "Files", &value, MUTED);
 				}
 				MRow::Game(g) => {
 					let title = st.games.get(g).map(|(_, t)| t.clone()).unwrap_or_default();

@@ -83,6 +83,23 @@ pub struct Restream {
 	pub adapt: Option<(u32, u32)>,
 }
 
+/// Gets the host's key (hex) and the session's transfers, and `None` when the session is over: drop them then.
+pub type OnCopySession = std::sync::Arc<dyn Fn(Option<(String, pulsar_core::transfer::Transfers)>) + Send + Sync>;
+
+/// See [`ConnectParams::copies`].
+#[derive(Clone)]
+pub struct Copies {
+	/// Where a transfer's state is kept, where the host's files go, who hears how it is going.
+	pub config: pulsar_core::transfer::Config,
+	pub on_session: OnCopySession,
+}
+
+impl std::fmt::Debug for Copies {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "Copies({:?})", self.config.state_dir)
+	}
+}
+
 /// See [`ConnectParams::progress`]: how far an attempt got, for a connecting screen.
 #[derive(Debug, Default)]
 pub struct ConnectProgress {
@@ -247,6 +264,9 @@ pub struct ConnectParams {
 	/// "Only watch": the session starts sending the host no input ([`crate::Client::set_watch_only`] turns it
 	/// off).
 	pub watch_only: bool,
+	/// Copying files and folders with the host. `None`: the file messages of a host reach the sink as
+	/// [`ClientEvent::Data`], and a newer host finds this client unable to take folders.
+	pub copies: Option<Copies>,
 }
 
 impl ConnectParams {
@@ -287,6 +307,7 @@ impl ConnectParams {
 			connect_timeout: Duration::from_secs(20),
 			freezes_until_keyframe: true,
 			watch_only: false,
+			copies: None,
 		}
 	}
 }

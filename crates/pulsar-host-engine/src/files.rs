@@ -4,10 +4,16 @@
 //! Paths are relative and start with the name of one of the host's roots (`data/homebrew`, `mnt/usb0/x.bin`);
 //! "" lists the roots. Every path is resolved (`..` and links included) and must stay inside its root.
 //! While a client has no control it gets nothing, and is told so (see [`no_control`]).
+//!
+//! That is how older clients download. Newer ones, and everything a client sends, use pulsar-core's file transfers
+//! (`pulsar_core::transfer`): [`Copies`] says where they keep their state and what they may touch.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use pulsar_core::service::{DataMsg, FsEntry};
+use pulsar_core::transfer::{Config, Source, Status, Transfers};
+use pulsar_core::Session;
 use tokio::sync::mpsc::Sender;
 
 /// One datagram per message, JSON-encoded bytes: 2 KiB of file per chunk keeps a chunk well under the UDP
@@ -25,14 +31,17 @@ const LIST_MAX: usize = 500;
 pub struct FsRoots(pub Vec<(String, PathBuf)>, pub Vec<PathBuf>);
 
 impl FsRoots {
+	/// The real path of the root `rel` starts with.
+	fn root(&self, rel: &str) -> Option<PathBuf> {
+		let first = rel.trim_matches('/').split('/').next()?;
+		let (_, root) = self.0.iter().find(|(name, _)| name == first)?;
+		std::fs::canonicalize(root).ok()
+	}
+
 	/// `rel` as a real path inside its root, or `None` (unknown root, absolute path, escape, missing).
 	pub fn resolve(&self, rel: &str) -> Option<PathBuf> {
-		let rel = rel.trim_matches('/');
-		let mut parts = rel.splitn(2, '/');
-		let first = parts.next()?;
-		let (_, root) = self.0.iter().find(|(name, _)| name == first)?;
-		let root = std::fs::canonicalize(root).ok()?;
-		let rest = Path::new(parts.next().unwrap_or(""));
+		let root = self.root(rel)?;
+		let rest = Path::new(rel.trim_matches('/').split_once('/').map_or("", |(_, rest)| rest));
 		if rest.components().any(|c| !matches!(c, Component::Normal(_))) {
 			return None;
 		}
@@ -47,14 +56,35 @@ impl FsRoots {
 		})
 	}
 
+	/// What a client gets that asks for `rel`: the file, or the folder without the paths it may not see.
+	pub fn source(&self, rel: &str) -> Option<Source> {
+		let real = self.resolve(rel)?;
+		let root = self.root(rel)?;
+		// Looked up once: a folder may hold tens of thousands of files. (Links below it are never followed.)
+		let denied: Vec<PathBuf> = self
+			.1
+			.iter()
+			.flat_map(|d| [Some(d.clone()), std::fs::canonicalize(d).ok()])
+			.flatten()
+			.filter(|d| !holds(&root, d))
+			.collect();
+		Some(Source::path(real).filter(move |p| !denied.iter().any(|d| holds(p, d))))
+	}
+
+	/// Where a client's files go: the folder it names when that is one below `received`, else `received` itself. A client
+	/// reads in all of the roots, but it only ever wrote there.
+	fn target(&self, received: &Path, dest: &str) -> PathBuf {
+		let inside = |p: &PathBuf| p.is_dir() && std::fs::canonicalize(received).is_ok_and(|r| p.starts_with(r));
+		self.resolve(dest).filter(inside).unwrap_or_else(|| received.to_path_buf())
+	}
+
 	/// The entries of `rel` (the roots for ""), folders first; empty when refused.
 	pub fn list(&self, rel: &str) -> Vec<FsEntry> {
 		if rel.trim_matches('/').is_empty() {
 			return self.0.iter().map(|(name, _)| FsEntry { name: name.clone(), dir: true, size: 0, sentinel: false }).collect();
 		}
 		let Some(dir) = self.resolve(rel) else { return Vec::new() };
-		let first = rel.trim_matches('/').split('/').next().unwrap_or_default();
-		let root = self.0.iter().find(|(name, _)| name == first).and_then(|(_, r)| std::fs::canonicalize(r).ok()).unwrap_or_default();
+		let root = self.root(rel).unwrap_or_default();
 		let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
 		let mut out: Vec<FsEntry> = rd
 			.filter_map(|e| e.ok())
@@ -89,12 +119,6 @@ fn no_control() -> Vec<FsEntry> {
 	vec![FsEntry { name: "No permission: the other device has not given you control".into(), dir: false, size: 0, sentinel: true }]
 }
 
-/// An upload was refused for lack of control. Uploads have no reply of their own, so the client's file manager gets
-/// that listing instead.
-pub(crate) fn refuse_upload(out: &Sender<DataMsg>) {
-	let _ = out.try_send(DataMsg::FsEntries { path: String::new(), entries: no_control() });
-}
-
 /// A listing cut to one datagram, with an inert "… N more" entry at the cut.
 fn cap(mut entries: Vec<FsEntry>) -> Vec<FsEntry> {
 	let mut used = 0;
@@ -112,6 +136,47 @@ fn cap(mut entries: Vec<FsEntry>) -> Vec<FsEntry> {
 		entries.push(FsEntry { name: format!("\u{2026} {more} more"), dir: false, size: 0, sentinel: true });
 	}
 	entries
+}
+
+/// File transfers with the clients (`HostExtras::copies`; none without it). A client needs control for them, asked all
+/// the time: taking it, or removing the device's pairing, stops them at once.
+#[derive(Clone)]
+pub struct Copies {
+	/// A private folder for what is needed to go on after a dropped connection or a restart.
+	pub state_dir: PathBuf,
+	/// Where the clients' files and folders are saved. Never over something that is there: they get another name.
+	pub received: PathBuf,
+	/// A session (its id) with this device (its key, hex) has its transfers from now on, until
+	/// [`crate::HostEvent::SessionEnded`]: drop them then.
+	pub on_start: Arc<dyn Fn(u64, String, Transfers) + Send + Sync>,
+	/// How a session's transfers go; from a thread of the transfer.
+	pub on_status: Arc<dyn Fn(u64, Status) + Send + Sync>,
+}
+
+impl Copies {
+	/// The transfers of an accepted session. `allowed`: the client has control.
+	pub(crate) async fn start(
+		&self,
+		session: &Session,
+		roots: Option<FsRoots>,
+		allowed: impl Fn() -> bool + Send + Sync + 'static,
+	) -> Transfers {
+		let sid = session.id();
+		let roots = Arc::new(roots.unwrap_or_default());
+		let mut config = Config::new(&self.state_dir);
+		config.allowed = Arc::new(allowed);
+		config.accept = {
+			let (roots, received) = (roots.clone(), self.received.clone());
+			Arc::new(move |offer| Ok(roots.target(&received, &offer.dest)))
+		};
+		config.resolve = Arc::new(move |path| roots.source(path));
+		let on_status = self.on_status.clone();
+		config.on_status = Arc::new(move |s| on_status(sid, s));
+		let transfers = Transfers::start(session, config).await;
+		let key = session.peer_pubkey().await.map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
+		(self.on_start)(sid, key, transfers.clone());
+		transfers
+	}
 }
 
 fn transfer_id() -> u32 {

@@ -56,6 +56,33 @@ fn write_png(name: &str, rgb: &[u8]) {
 	println!("{}", path.display());
 }
 
+/// Files on their way, one in every kind of state.
+fn copies() -> std::sync::Arc<Vec<FileCopy>> {
+	let copy = |key, name: &str, state, bytes, total| FileCopy {
+		key,
+		name: name.to_string(),
+		peer: String::from("Alex\u{2019}s Laptop"),
+		hosting: true,
+		state,
+		bytes,
+		bytes_total: Some(total),
+		files: 9_120,
+		files_total: Some(48_211),
+		bytes_per_s: if state == CopyState::Running { 41_300_000 } else { 0 },
+		can_pause: true,
+		..FileCopy::default()
+	};
+	std::sync::Arc::new(vec![
+		copy(1, "Elden Ring", CopyState::Running, 37_400_000_000, 98_300_000_000),
+		copy(2, "Screenshots", CopyState::Waiting, 0, 740_000_000),
+		copy(3, "The Witcher 3 Wild Hunt Complete Edition with all the extra content", CopyState::Paused(CopyReason::NoSpace), 21_000_000_000, 64_000_000_000),
+		copy(4, "Saves", CopyState::Paused(CopyReason::Connection), 1_200_000, 5_600_000),
+		FileCopy { left_out: 3, ..copy(5, "Mods", CopyState::Done, 2_300_000_000, 2_300_000_000) },
+		FileCopy { outgoing: true, ..copy(6, "Videos", CopyState::Failed(CopyReason::Gone), 0, 1) },
+		copy(7, "Notes.txt", CopyState::Done, 4_000, 4_000),
+	])
+}
+
 /// A stand-in for the stream: sky, sun, hills and a road.
 fn picture() -> Vec<u8> {
 	let (w, h) = (WIDTH as usize, HEIGHT as usize);
@@ -290,7 +317,27 @@ fn main() {
 	rig.press(buttons::OPTIONS);
 	s.shot(&mut rig, "dialog_host_tools");
 	rig.press(buttons::CIRCLE);
-	rig.set(|st| st.host_chat.clear());
+	rig.set(|st| {
+		st.host_chat.clear();
+		st.received_dir = String::from("/data/pulsar-ps5/received");
+		st.copies = copies();
+	});
+	s.shot(&mut rig, "home_host_copying");
+	rig.press(buttons::OPTIONS);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::DOWN);
+	rig.press(buttons::CROSS);
+	s.shot(&mut rig, "copies");
+	rig.press(buttons::CROSS);
+	s.shot(&mut rig, "copies_menu");
+	rig.press(buttons::DOWN);
+	rig.press(buttons::CROSS);
+	s.shot(&mut rig, "copies_cancel");
+	rig.press(buttons::CIRCLE);
+	rig.set(|st| st.copies = Default::default());
+	s.shot(&mut rig, "copies_empty");
+	rig.press(buttons::CIRCLE);
 	rig.take();
 	rig.press(buttons::CROSS);
 	s.shot(&mut rig, "dialog_stop_hosting");

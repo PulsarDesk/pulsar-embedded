@@ -1015,19 +1015,12 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 					}
 				}
 			}),
-			on_file: Box::new({
-				let (host, ctx, allowed) = (host.clone(), ctx.clone(), allowed.clone());
-				// Read per message: a file that loses control half way lacks pieces, and one without a start is none.
-				// Not checked here that a piece has a start: datagrams change places, so it may come right behind.
-				move |msg: DataMsg| {
-					if allowed() {
-						(host.events)(HostEvent::File { session: sid, msg });
-					} else if matches!(msg, DataMsg::FileBegin { .. }) {
-						tracing::info!(session = sid, "file refused: this client has no control");
-						crate::files::refuse_upload(&ctx.out);
-					}
-				}
-			}),
+			// Everything about files that comes in, also from older clients. (`on_fs` still answers their listings and
+			// downloads.)
+			transfers: match &host.copies {
+				Some(c) => Some(c.start(&session, host.files.clone(), allowed.clone()).await),
+				None => None,
+			},
 			on_fs: match host.files.clone() {
 				Some(roots) => Box::new(crate::files::on_fs(roots, ctx.out.clone(), allowed.clone())),
 				None => Box::new(|_| {}),

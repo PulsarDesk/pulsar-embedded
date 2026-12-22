@@ -466,7 +466,7 @@ impl Ui {
 					let peer = session.as_ref().map(|s| s.peer.clone());
 					let blocked = session.as_ref().is_some_and(|s| s.blocked);
 					let watching = session.as_ref().map(|s| s.watching.clone()).unwrap_or_default();
-					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), peer.as_deref(), blocked, &watching)));
+					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), peer.as_deref(), blocked, &watching, !self.app.copies.is_empty())));
 				}
 			}
 			Ev::Press(buttons::OPTIONS) => {
@@ -911,11 +911,22 @@ impl Ui {
 			}
 			HostState::Running { .. } => tr(l, "Enter this ID on the other device.").to_string(),
 		};
-		// The connected device's latest message, or the files it sent, instead.
+		// What is being copied, the connected device's latest message, or the files it sent, instead.
+		let copy = self.app.copies.iter().find(|c| c.hosting && c.state == CopyState::Running);
 		let from_peer = matches!(&self.app.host, HostState::Running { session: Some(_), .. });
+		let sub = match (copy, sub) {
+			(Some(c), _) if from_peer => {
+				let what = trf(l, if c.outgoing { "Sending {}" } else { "Receiving {}" }, &[&c.name]);
+				match c.percent() {
+					Some(p) => format!("{p} \u{00b7} {what}"),
+					None => what,
+				}
+			}
+			(_, sub) => sub,
+		};
 		let sub = match (self.app.host_chat.last().filter(|c| !c.mine), &self.app.host_received.last) {
-			(Some(c), _) if from_peer => format!("\u{201c}{}\u{201d}", c.text),
-			(None, Some(f)) if from_peer => trf(l, "Received {}", &[f]),
+			(Some(c), _) if from_peer && copy.is_none() => format!("\u{201c}{}\u{201d}", c.text),
+			(None, Some(f)) if from_peer && copy.is_none() => trf(l, "Received {}", &[f]),
 			_ => sub,
 		};
 		s.text_fit(tx, r.y + pad + 76, Face::Body, T_SMALL, MUTED, &sub, text_w);

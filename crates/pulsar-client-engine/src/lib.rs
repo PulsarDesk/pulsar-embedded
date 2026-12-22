@@ -40,7 +40,7 @@ use tokio::sync::mpsc;
 pub use engine::resolve_relay;
 pub use sink::{ChannelSink, MediaQueue};
 pub use types::{
-	AudioFrame, ClientConfig, ClientError, ClientEvent, ConnectParams, ConnectProgress, EndReason, Restream, MediaSink, PasswordPrompt, SessionInfo, Stats,
+	AudioFrame, ClientConfig, ClientError, ClientEvent, ConnectParams, ConnectProgress, Copies, EndReason, Restream, MediaSink, PasswordPrompt, SessionInfo, Stats,
 	Target, VideoFrame, PROMPT_NEEDED, PROMPT_WRONG, STAGE_AUTHORIZING, STAGE_PREPARING, STAGE_REACHING,
 };
 

@@ -469,6 +469,12 @@ impl Ui {
 	/// What the rest of the app is doing; the UI never performs I/O itself. Call it whenever
 	/// something changed (calling it every frame is fine).
 	pub fn set_state(&mut self, state: &AppState) {
+		// How far the copies are changes several times a second: nothing to draw for it over a bare stream.
+		if state.copies != self.app.copies {
+			let old = std::mem::replace(&mut self.app.copies, state.copies.clone());
+			self.touched |= self.mode() != ViewMode::StreamOnly;
+			self.copies_changed(&old);
+		}
 		if *state == self.app {
 			return;
 		}
@@ -777,7 +783,7 @@ impl Ui {
 			return false;
 		}
 		match &self.modal {
-			Some(Modal::Dialog(_)) | Some(Modal::Picker(_)) | Some(Modal::Licenses(_)) => true,
+			Some(Modal::Dialog(_)) | Some(Modal::Picker(_)) | Some(Modal::Licenses(_)) | Some(Modal::Copies(_)) => true,
 			Some(_) => false,
 			None => {
 				self.totp_sheet().is_none()
@@ -847,10 +853,10 @@ impl Ui {
 			}
 			Hit::Pick(i) => {
 				let now = self.now;
-				if let Some(Modal::Picker(p)) = self.modal.as_mut() {
-					if p.sel != i {
-						p.move_to(i, now);
-					}
+				match self.modal.as_mut() {
+					Some(Modal::Picker(p)) if p.sel != i => p.move_to(i, now),
+					Some(Modal::Copies(v)) => v.focus(&self.app.copies, i),
+					_ => {}
 				}
 			}
 			Hit::Key(r, c) => {
@@ -900,6 +906,7 @@ impl Ui {
 		match self.view() {
 			View::Stream if matches!(self.modal, Some(Modal::Keyboard(_))) => Screen::Keyboard,
 			View::Stream if matches!(self.modal, Some(Modal::Dialog(_))) => Screen::Dialog,
+			View::Stream if matches!(self.modal, Some(Modal::Copies(_))) => Screen::Copies,
 			View::Stream if self.stream.menu_open => Screen::StreamMenu,
 			View::Stream => Screen::Stream,
 			View::Status(Status::Failed(_)) => Screen::Failed,
@@ -921,6 +928,7 @@ impl Ui {
 					(Some(Modal::Dialog(_)), _) => Screen::Dialog,
 					(Some(Modal::Picker(_)), _) => Screen::Picker,
 					(Some(Modal::Licenses(_)), _) => Screen::Licenses,
+					(Some(Modal::Copies(_)), _) => Screen::Copies,
 					(Some(Modal::Keyboard(_)), _) => Screen::Keyboard,
 					(None, Route::Home) => Screen::Home,
 					(None, Route::EnterId) => Screen::EnterId,

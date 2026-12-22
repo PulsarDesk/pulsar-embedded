@@ -35,6 +35,7 @@
 //! }
 //! ```
 
+mod copies;
 mod entry;
 mod gfx;
 mod home;
@@ -56,6 +57,7 @@ mod types;
 mod ui;
 mod widgets;
 
+pub use copies::{copy_notice, received_notice};
 pub use notices::wrong_codes_title;
 pub use types::*;
 pub use ui::{PointerClick, Ui};

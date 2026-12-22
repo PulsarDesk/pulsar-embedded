@@ -43,7 +43,7 @@ pub use backend::{
 pub use config::{
 	Approval, ApprovalRequest, Approver, AuthVia, BusyPolicy, EventSink, HostConfig, HostEvent, HostOptions, PeerInfo, StreamInfo,
 };
-pub use files::FsRoots;
+pub use files::{Copies, FsRoots};
 pub use throttle::Source;
 pub use host::{resolve_relay, run, GameLibrary, Host, HostError, HostExtras, WakeInfoFn};
 pub use stream::{DropFilter, StreamCounters};

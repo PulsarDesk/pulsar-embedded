@@ -22,6 +22,7 @@ use pulsar_core::adapt::{self, Controller};
 use pulsar_core::audio::{AudioRepair, Repaired};
 use pulsar_core::proto::{DeviceId, DEFAULT_RELAY_PORT};
 use pulsar_core::service::{self, media, ClientStats, DataMsg, HostAuth, InputEvent, QualityPref, StreamReq};
+use pulsar_core::transfer::Transfers;
 use pulsar_core::{ConnError, Identity, Node, RelayCreds, Session, SessionSender, Transport};
 use pulsar_rtp::{parse_audio, Codec, VideoReceiver};
 use tokio::sync::mpsc;
@@ -242,12 +243,26 @@ fn has(features: &[String], f: &str) -> bool {
 	features.iter().any(|x| x == f)
 }
 
+/// A session's transfers; the app is told when they are over, however the session ends.
+struct CopySession {
+	transfers: Transfers,
+	on_session: crate::types::OnCopySession,
+}
+
+impl Drop for CopySession {
+	fn drop(&mut self) {
+		(self.on_session)(None);
+	}
+}
+
 /// Everything the receive loop owns.
 pub(crate) struct Running {
 	sess: Session,
 	// Keeps the node (its socket, receive loop and relay registration) alive.
 	_node: Arc<Node>,
 	sender: SessionSender,
+	/// Copying files, next to the stream.
+	transfers: Option<CopySession>,
 	sink: Box<dyn MediaSink>,
 	cmds: mpsc::UnboundedReceiver<Cmd>,
 	stats_out: Arc<Mutex<Stats>>,
@@ -501,6 +516,15 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 		stream_requests: 1,
 		..Stats::default()
 	}));
+	let transfers = match &p.copies {
+		Some(c) => {
+			let t = Transfers::start(&sess, c.config.clone()).await;
+			let key = sess.peer_pubkey().await.map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
+			(c.on_session)(Some((key, t.clone())));
+			Some(CopySession { transfers: t, on_session: c.on_session.clone() })
+		}
+		None => None,
+	};
 	let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 	let (input_tx, input_rx) = mpsc::unbounded_channel();
 	tokio::spawn(forward_input(sender.clone(), input_rx));
@@ -508,6 +532,7 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 		sess,
 		_node: node,
 		sender: sender.clone(),
+		transfers,
 		sink,
 		cmds: cmd_rx,
 		stats: stats_out.lock().unwrap().clone(),
@@ -726,6 +751,9 @@ impl Running {
 					}
 				}
 				for bytes in &batch {
+					if self.transfers.as_ref().is_some_and(|t| t.transfers.on_payload(bytes)) {
+						continue;
+					}
 					let Some((tag, body)) = media::parse(bytes) else {
 						if service::is_pong(bytes) {
 							// Keepalive Pong → round-trip time: the HUD, the delay-aware
@@ -1020,6 +1048,10 @@ impl Running {
 	}
 
 	fn on_data(&mut self, msg: DataMsg) {
+		if let (Some(t), DataMsg::FileBegin { .. } | DataMsg::FileChunk { .. } | DataMsg::FileEnd { .. }) = (&self.transfers, &msg) {
+			// A host from before the transfers.
+			return t.transfers.on_legacy(msg);
+		}
 		let ev = match msg {
 			DataMsg::Stats(s) => match s.strip_prefix('!') {
 				Some(err) => ClientEvent::HostError(err.to_string()),

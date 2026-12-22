@@ -114,6 +114,8 @@ pub enum Screen {
 	Picker,
 	/// Settings › About › Open source licences.
 	Licenses,
+	/// The list of files being copied.
+	Copies,
 	/// The on-screen keyboard for a setting or a rename.
 	Keyboard,
 	/// "Allow this device?" while hosting.
@@ -273,6 +275,8 @@ pub enum Action {
 	HostBlockSession { id: u64, blocked: bool },
 	/// Hosting: disconnect the connected device.
 	HostKick,
+	/// Something for one of [`AppState::copies`].
+	Copy { key: u64, what: CopyAction },
 	/// Hosting: a new one-time password.
 	HostNewPassword,
 	/// The notice about wrong two-factor codes was closed ([`AppState::wrong_codes`]).
@@ -1116,6 +1120,10 @@ pub struct AppState {
 	/// While hosting: the chat with the connected device, and the files it sent.
 	pub host_chat: Vec<ChatLine>,
 	pub host_received: Received,
+	/// Files and folders on their way, and the last ones that ended: newest first.
+	pub copies: std::sync::Arc<Vec<FileCopy>>,
+	/// The folder received files are saved in, as shown.
+	pub received_dir: String,
 	/// Split screen (layout 0: off).
 	pub split: SplitInfo,
 	/// On a split screen: the settings of the session the stream menu works on (the screen controller 1 plays);
@@ -1307,6 +1315,69 @@ impl Received {
 		self.count += 1;
 		self.last = Some(name);
 	}
+}
+
+/// A file or folder on its way between this console and another device, or the end of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileCopy {
+	pub key: u64,
+	/// The file or folder.
+	pub name: String,
+	/// The other device, by its name.
+	pub peer: String,
+	pub outgoing: bool,
+	/// With a device connected to this console's host; else with the host this console streams from.
+	pub hosting: bool,
+	pub state: CopyState,
+	pub files: u64,
+	pub bytes: u64,
+	/// `None` while the sender still counts.
+	pub files_total: Option<u64>,
+	pub bytes_total: Option<u64>,
+	pub bytes_per_s: u64,
+	/// Files that could not be copied, and links (which are not).
+	pub left_out: u64,
+	/// It can be paused and continued: the other device is connected, and its Pulsar is new enough.
+	pub can_pause: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyState {
+	#[default]
+	Waiting,
+	Running,
+	/// Can go on.
+	Paused(CopyReason),
+	Failed(CopyReason),
+	Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyReason {
+	Cancelled,
+	/// Somebody pressed Pause, here or there.
+	User,
+	Connection,
+	NoControl,
+	NoSpace,
+	Refused,
+	Busy,
+	Disk,
+	Gone,
+	Damaged,
+	Lost,
+	PeerTooOld,
+	Other,
+}
+
+/// See [`Action::Copy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyAction {
+	Pause,
+	Resume,
+	Cancel,
+	/// Off the list; for one that is over.
+	Remove,
 }
 
 /// A device paired with this console's host.
