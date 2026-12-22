@@ -31,6 +31,7 @@ pub mod files;
 mod host;
 pub mod pairing;
 mod session;
+mod store;
 mod stream;
 mod throttle;
 

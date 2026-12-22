@@ -139,8 +139,7 @@ async fn rig_in(o: RigOptions, relay_addr: String, dir: PathBuf) -> Option<Rig> 
 		..Config::default()
 	};
 	let mut config = HostConfig::in_memory(core, dir.join("host.key"));
-	// Only the directory counts (the paired devices live next to it); nothing writes the file.
-	config.config_path = Some(dir.join("config.json"));
+	config.pairing_dir = Some(dir.clone());
 	config.options.lan_discovery = false;
 	config.options.fec_from_start = o.fec_from_start;
 	config.options.busy = o.busy;

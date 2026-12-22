@@ -465,7 +465,8 @@ impl HostManager {
 		}
 		// The console's mouse is relative only: the client sends raw deltas (a game camera turns past the edge).
 		config.options.relative_mouse = true;
-		// With a relay of its own, the host registers there (the saved relay stays for later).
+		// With a relay of its own, the host registers there (the saved relay stays for later). The paired devices, their
+		// blocks and removals are the same as with any relay (`pairing_dir` stays).
 		if config.core.use_local_relay {
 			config.core.relay = format!("127.0.0.1:{}", crate::app::LOCAL_RELAY_PORT);
 			config.config_path = None;

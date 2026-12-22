@@ -150,7 +150,7 @@ pub(crate) struct HostShared {
 	pub links: Mutex<HashMap<u64, Link>>,
 	pub drop_filter: Option<DropFilter>,
 	pub counters: Arc<StreamCounters>,
-	/// `paired_devices.json` next to `config.json`; `None` for an in-memory config (no pairing).
+	/// `paired_devices.json` in [`HostConfig::pairing_dir`]; `None`: no pairing.
 	pub pairing: Option<std::path::PathBuf>,
 	access: Mutex<Access>,
 	/// Devices whose controls the host's user took and that are not on the paired list (it keeps its own). See
@@ -497,7 +497,7 @@ impl Host {
 			live: Mutex::new(None),
 			watchers: Mutex::new(HashMap::new()),
 			counters: Arc::new(StreamCounters::default()),
-			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
+			pairing: config.pairing_dir.as_ref().map(crate::pairing::path_in),
 			blocked_keys: Mutex::default(),
 			revoked: Mutex::default(),
 			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),

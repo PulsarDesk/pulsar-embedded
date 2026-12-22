@@ -87,6 +87,9 @@ pub struct HostConfig {
 	pub core: Config,
 	/// Where `core` is saved when the relay issues an access key (`None` = never saved).
 	pub config_path: Option<PathBuf>,
+	/// The folder with the list of paired devices, their blocks and the clients known here (see [`crate::pairing`]);
+	/// `None` = this host keeps none and nobody can pair.
+	pub pairing_dir: Option<PathBuf>,
 	/// The device identity: 32 raw X25519 secret bytes, created on first use. The relay maps
 	/// the public key to the 9-digit ID, so keeping this file keeps the ID.
 	pub identity_path: PathBuf,
@@ -109,6 +112,7 @@ impl HostConfig {
 		Self {
 			core: Config::load(&config_path),
 			config_path: Some(config_path),
+			pairing_dir: Some(dir.to_path_buf()),
 			identity_path: dir.join("identity.key"),
 			options,
 			relay_password: None,
@@ -122,6 +126,7 @@ impl HostConfig {
 		Self {
 			core,
 			config_path: None,
+			pairing_dir: None,
 			identity_path: identity_path.into(),
 			options: HostOptions::default(),
 			relay_password: None,
@@ -133,10 +138,13 @@ impl HostConfig {
 	/// one).
 	pub fn save(&self) -> std::io::Result<()> {
 		let Some(path) = &self.config_path else { return Ok(()) };
-		self.core.save(path)?;
+		if self.core.save(path).is_err() {
+			// The disk is full: a password that was removed must not be back after a restart.
+			crate::store::write_in_place(path, &serde_json::to_string_pretty(&self.core).expect("config serializes"))?;
+		}
 		if let Some(dir) = path.parent() {
 			let json = serde_json::to_string_pretty(&self.options).expect("options serialize");
-			std::fs::write(dir.join("host-engine.json"), json)?;
+			crate::store::write_in_place(&dir.join("host-engine.json"), &json)?;
 		}
 		Ok(())
 	}
@@ -258,3 +266,27 @@ pub enum Approval {
 pub type Approver = Arc<
 	dyn Fn(ApprovalRequest) -> std::pin::Pin<Box<dyn std::future::Future<Output = Approval> + Send>> + Send + Sync,
 >;
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn settings_are_saved_without_room_for_a_second_file() {
+		let dir = std::env::temp_dir().join(format!("pulsar-config-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let mut c = HostConfig::load(&dir);
+		c.core.connect_password = "old".into();
+		c.save().unwrap();
+		for tmp in [format!("config.json.{}.tmp", std::process::id()), "config.json.tmp".into(), "host-engine.json.tmp".into()] {
+			std::fs::create_dir(dir.join(tmp)).unwrap();
+		}
+		c.core.connect_password.clear();
+		c.options.one_time_password = false;
+		c.save().unwrap();
+		let c = HostConfig::load(&dir);
+		assert!(c.core.connect_password.is_empty() && !c.options.one_time_password);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+}

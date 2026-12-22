@@ -97,11 +97,18 @@ impl TrustStore {
 	}
 
 	fn save(&self, path: &Path) {
+		self.save_with(path, crate::store::write);
+	}
+
+	/// A removal or a block: it must last, also on a full disk.
+	fn save_firmly(&self, path: &Path) {
+		self.save_with(path, crate::store::write_in_place);
+	}
+
+	fn save_with(&self, path: &Path, write: fn(&Path, &str) -> std::io::Result<()>) {
 		let Ok(json) = serde_json::to_string_pretty(self) else { return };
-		// Written next to the file and renamed, so a crash never leaves half a list.
-		let tmp = path.with_extension("json.tmp");
-		if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, path).is_err() {
-			let _ = std::fs::remove_file(&tmp);
+		if let Err(e) = write(path, &json) {
+			tracing::warn!(error = %e, "{} could not be saved", path.display());
 		}
 	}
 
@@ -226,7 +233,7 @@ pub(crate) fn forget_with(path: &Path, key_hex: Option<&str>, live: impl FnOnce(
 	for k in &gone {
 		s.remove_hex(k);
 	}
-	s.save(path);
+	s.save_firmly(path);
 	let known = path.with_file_name(KNOWN_FILE);
 	if wanted.is_none() {
 		let _ = std::fs::remove_file(known);
@@ -273,7 +280,7 @@ pub(crate) fn set_block(path: &Path, key: &[u8; 32], on: bool, live: impl FnOnce
 	}
 	let changed = s.set_blocked(key, on);
 	if changed {
-		s.save(path);
+		s.save_firmly(path);
 		tracing::info!(on, "pairing: control block of a device changed");
 	}
 	live(true);
@@ -367,7 +374,7 @@ fn leave(path: &Path, key: &[u8; 32]) {
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	let mut s = TrustStore::load(path);
 	if s.leave(key) {
-		s.save(path);
+		s.save_firmly(path);
 		tracing::info!("pairing: client key no longer trusted");
 	}
 }
@@ -390,8 +397,7 @@ enum State {
 	Done(bool, &'static str),
 }
 
-/// The session's `DataHandlers::on_pair`. `path` = `None`: this host keeps no list (an
-/// in-memory config). `via` = `None`: a view-only session (it never pairs). `control`: see [`may_pair`];
+/// The session's `DataHandlers::on_pair`. `path` = `None`: this host keeps no list. `via` = `None`: a view-only session (it never pairs). `control`: see [`may_pair`];
 /// `blocked`: see [`add`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn on_pair(
@@ -584,6 +590,23 @@ mod tests {
 			s.add(&[i.wrapping_add(2); 32], "d", "x", 100 + i as u64);
 		}
 		assert!(s.is_blocked(&a) && s.devices.len() == MAX_DEVICES);
+		let _ = std::fs::remove_dir_all(&d);
+	}
+
+	/// Received files may fill the disk: what the host's user takes away stays taken away.
+	#[test]
+	fn a_removal_and_a_block_last_on_a_full_disk() {
+		let d = dir("full");
+		let p = path_in(&d);
+		let (a, b) = ([1u8; 32], [2u8; 32]);
+		add(&p, &a, "Laptop", "x");
+		add(&p, &b, "Tablet", "x");
+		// No room for a second file.
+		std::fs::create_dir(p.with_extension("json.tmp")).unwrap();
+		set_block(&p, &a, true, |_| {});
+		assert!(forget(&d, &key_hex(&b)));
+		assert!(list_session(Some(&p), Some(&a), |blocked| blocked));
+		assert!(is_paired(&p, &a) && !is_paired(&p, &b));
 		let _ = std::fs::remove_dir_all(&d);
 	}
 
