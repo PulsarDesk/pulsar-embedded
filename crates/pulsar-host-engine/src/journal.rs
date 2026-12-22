@@ -16,6 +16,23 @@ fn path(state_dir: &Path, peer: &str, id: &str) -> PathBuf {
 	state_dir.join(format!("in-{key}.log"))
 }
 
+/// Is this incoming transfer still kept?
+pub fn kept(state_dir: &Path, peer: &str, id: &str) -> bool {
+	path(state_dir, peer, id).exists()
+}
+
+/// Its journal goes, whatever is in it.
+pub fn remove(state_dir: &Path, peer: &str, id: &str) {
+	let _ = std::fs::remove_file(path(state_dir, peer, id));
+}
+
+/// The half files it has in its target folder: of a large file, and of a small one.
+pub fn half_files(folder: &Path, peer: &str, id: &str) -> [PathBuf; 2] {
+	let log = path(folder, peer, id);
+	let key = log.file_stem().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("in-")).unwrap_or_default();
+	["part", "tmp"].map(|end| folder.join(format!(".pulsar-{key}.{end}")))
+}
+
 /// The hash the journal has instead of a file's path.
 fn hash(name: &str) -> u64 {
 	let mut h = Sha256::new();
@@ -60,6 +77,7 @@ pub fn top_items(state_dir: &Path, s: &Status) -> Vec<PathBuf> {
 /// of the app: the journal then looks like one of another run.
 pub fn distrust(state_dir: &Path, peer: &str, id: &str) {
 	let file = std::fs::File::options().append(true).open(path(state_dir, peer, id));
-	// (Not there: given up, or never begun.)
-	let _ = file.and_then(|mut f| f.write_all(b"\n{\"run\":0}\n"));
+	// (Not there: given up, or never begun.) The empty lines: the core reads the last 16 bytes as text and takes a
+	// transfer for a broken one when they start inside a letter, as after a folder with a name that is not ASCII.
+	let _ = file.and_then(|mut f| f.write_all(b"\n\n\n\n\n\n{\"run\":0}\n"));
 }

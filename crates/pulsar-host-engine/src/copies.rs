@@ -178,7 +178,8 @@ fn still_there(_len: usize) -> std::io::Result<()> {
 pub(crate) struct Desk {
 	app: Copies,
 	roots: Arc<FsRoots>,
-	/// Unfinished copies into a named folder, by peer and id. (The others go to `received`.)
+	/// Unfinished copies into a named folder, by peer and id (the others go to `received`), and those given up while their
+	/// drive was out: see [`Desk::sweep`].
 	targets: Mutex<HashMap<String, Target>>,
 	/// Stopped because of their folder, until they run again.
 	troubles: Mutex<HashMap<String, Trouble>>,
@@ -189,17 +190,38 @@ pub(crate) struct Held(#[allow(dead_code)] Arc<Mutex<Option<Transfers>>>);
 
 impl Desk {
 	pub fn new(app: Copies, roots: Option<FsRoots>) -> Arc<Self> {
-		let mut targets = load(&app.state_dir);
-		if !targets.is_empty() {
-			let stored = transfer::stored(&app.state_dir);
-			targets.retain(|k, _| stored.iter().any(|s| key(&s.peer, &s.id) == *k));
+		let targets = Mutex::new(load(&app.state_dir));
+		let desk = Self { app, roots: Arc::new(roots.unwrap_or_default()), targets, troubles: Mutex::default() };
+		desk.sweep();
+		Arc::new(desk)
+	}
+
+	/// Copies that are not kept any more (cancelled, their pairing removed, too old; not always through this one) are
+	/// forgotten. The core deletes their half files, but not from a drive that is out: those go here when it is back.
+	fn sweep(&self) {
+		let mut targets = self.targets.lock().unwrap();
+		let before = targets.len();
+		targets.retain(|key, t| {
+			let Some((peer, id)) = key.split_once('/') else { return false };
+			if journal::kept(&self.app.state_dir, peer, id) {
+				return true;
+			}
+			let there = self.check(t);
+			if there.is_ok() {
+				journal::half_files(&t.folder, peer, id).iter().for_each(|p| drop(std::fs::remove_file(p)));
+			}
+			there == Err(Trouble::NoDrive)
+		});
+		if targets.len() != before {
+			self.save(&targets);
 		}
-		Arc::new(Self { app, roots: Arc::new(roots.unwrap_or_default()), targets: Mutex::new(targets), troubles: Mutex::default() })
 	}
 
 	/// The transfers of an accepted session. `allowed`: the client has control.
 	pub async fn start(self: &Arc<Self>, session: &Session, allowed: impl Fn() -> bool + Send + Sync + 'static) -> (Transfers, Held) {
 		let sid = session.id();
+		let desk = self.clone();
+		tokio::task::spawn_blocking(move || desk.sweep());
 		let mut config = Config::new(&self.app.state_dir);
 		config.allowed = Arc::new(allowed);
 		config.accept = {
@@ -228,10 +250,12 @@ impl Desk {
 		for k in keys {
 			transfer::forget_peer(&self.app.state_dir, k);
 			let peer: String = k.iter().map(|b| format!("{b:02x}")).collect();
-			let mut targets = self.targets.lock().unwrap();
-			targets.retain(|k, _| !k.starts_with(&peer));
-			self.save(&targets);
+			// (The core leaves a journal that it cannot read.)
+			let of = |k: &String| k.split_once('/').filter(|(p, _)| *p == peer).map(|(_, id)| id.to_string());
+			let left: Vec<String> = self.targets.lock().unwrap().keys().filter_map(of).collect();
+			left.iter().for_each(|id| journal::remove(&self.app.state_dir, &peer, id));
 		}
+		self.sweep();
 	}
 
 	fn save(&self, targets: &HashMap<String, Target>) {
@@ -248,6 +272,7 @@ impl Desk {
 	}
 
 	fn accept(&self, offer: &Offer) -> Result<PathBuf, Reason> {
+		self.sweep();
 		let (chosen, answer) = match self.choose(&offer.dest) {
 			Ok(None) => (Chosen::Received, Ok(self.app.received.clone())),
 			Ok(Some(t)) => (Chosen::Named(t.clone()), Ok(t.folder)),
@@ -353,7 +378,13 @@ impl Desk {
 				// the core, when it finds such a loss after a restart, does not note it: a second go would trust it again.
 				journal::distrust(&self.app.state_dir, &s.peer, &s.id);
 			}
-			(State::Done | State::Failed(_), t) => {
+			(State::Failed(_), t) => {
+				self.troubles.lock().unwrap().remove(&key);
+				if t.is_some() {
+					self.sweep();
+				}
+			}
+			(State::Done, t) => {
 				self.troubles.lock().unwrap().remove(&key);
 				if t.is_some() {
 					let mut targets = self.targets.lock().unwrap();
@@ -586,6 +617,72 @@ mod tests {
 			Ok(Some(t)) => assert_eq!(desk.check(&t), Err(Trouble::NoDrive), "{t:?}"),
 			t => panic!("{t:?}"),
 		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn a_target_is_kept_over_a_restart_whatever_its_journal_ends_with() {
+		let (dir, desk) = desk("restart", Arc::new(|_| Some(Volume { mount: "/".into(), size: 1 })));
+		let t = desk.choose("data/homebrew").unwrap().unwrap();
+		let (_, part) = unfinished(&desk, "a", &t);
+		let again = Desk::new(desk.app.clone(), Some((*desk.roots).clone()));
+		assert_eq!(again.targets.lock().unwrap().get("ab/a"), Some(&t));
+		assert!(part.exists());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Given up while the drive is out, by whatever way (cancelled, its pairing removed, too old): the half file goes when
+	/// the drive is back, also after a restart.
+	#[test]
+	fn a_half_file_on_a_drive_that_is_out_goes_when_it_is_back() {
+		let there = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let (dir, mut desk) = desk("rest", Arc::new({
+			let there = there.clone();
+			move |p: &Path| {
+				let there = there.load(std::sync::atomic::Ordering::SeqCst);
+				let mount = p.ancestors().find(|a| a.ends_with("usb0")).filter(|_| there).unwrap_or(Path::new("/"));
+				Some(Volume { mount: mount.into(), size: 7 })
+			}
+		}));
+		let (usb, out) = (dir.join("mnt/usb0"), dir.join("drive"));
+		for restart in [false, true] {
+			let t = desk.choose("mnt/usb0/games").unwrap().unwrap();
+			let (log, part) = unfinished(&desk, "a", &t);
+			let (_, other) = unfinished(&desk, "b", &t);
+			// The drive goes; an empty mount point stays.
+			there.store(false, std::sync::atomic::Ordering::SeqCst);
+			std::fs::rename(&usb, &out).unwrap();
+			std::fs::create_dir_all(usb.join("games")).unwrap();
+			transfer::discard(&desk.app.state_dir, "ab", "a");
+			let _ = std::fs::remove_file(&log);
+			desk.sweep();
+			std::fs::remove_dir_all(&usb).unwrap();
+			std::fs::rename(&out, &usb).unwrap();
+			there.store(true, std::sync::atomic::Ordering::SeqCst);
+			assert!(part.exists());
+			if restart {
+				desk = Arc::into_inner(Desk::new(desk.app.clone(), Some((*desk.roots).clone()))).unwrap();
+			}
+			desk.sweep();
+			assert!(!part.exists(), "restart: {restart}");
+			assert!(other.exists(), "that one can go on");
+			assert_eq!(desk.targets.lock().unwrap().keys().collect::<Vec<_>>(), ["ab/b"]);
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A removed device leaves nothing, also when the core cannot read the end of its journal.
+	#[test]
+	fn a_removed_pairing_leaves_no_half_file() {
+		let (dir, desk) = desk("forget", Arc::new(|_| Some(Volume { mount: "/".into(), size: 1 })));
+		let t = desk.choose("data/homebrew").unwrap().unwrap();
+		let peer = "ab".repeat(32);
+		let (log, part) = unfinished_of(&desk, &peer, "a", &t);
+		let (_, other) = unfinished(&desk, "a", &t);
+		desk.forget(&[[0xab; 32]]);
+		assert!(!log.exists() && !part.exists());
+		assert!(other.exists());
+		assert_eq!(desk.targets.lock().unwrap().keys().collect::<Vec<_>>(), ["ab/a"]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
