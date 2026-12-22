@@ -72,11 +72,15 @@ impl Entry {
 		matches!(self.copy.state, CopyState::Done | CopyState::Failed(_))
 	}
 
-	/// It may leave the list when that is too long: it is over, or it could not even begin here (no folder yet), so there
-	/// is nothing of it. The other device knows it, and may offer any number of those.
-	fn spare(&self) -> bool {
+	/// It could not even begin here (no folder yet), so there is nothing of it. Only the other device knows it.
+	fn not_begun(&self) -> bool {
 		let c = &self.copy;
-		self.over() || !c.outgoing && c.folder.is_empty() && matches!(c.state, CopyState::Paused(_))
+		!c.outgoing && c.folder.is_empty() && matches!(c.state, CopyState::Paused(_))
+	}
+
+	/// It may leave the list when that is too long. (A device may offer any number that cannot begin.)
+	fn spare(&self) -> bool {
+		self.over() || self.not_begun()
 	}
 }
 
@@ -220,6 +224,11 @@ impl Copies {
 		let (key, before) = match known {
 			Some(key) => (key, all.entries.get(&key).map(|e| (e.copy.state, e.copy.question.is_some()))),
 			None => {
+				// The same files sent again after a cancel are a new transfer, and the device says nothing of the one it gave
+				// up when this console had nothing of that.
+				let old = all.entries.iter().filter(|(_, e)| e.not_begun() && e.side == side && e.peer == s.peer && e.copy.name == copy.name);
+				let old: Vec<u64> = old.map(|(k, _)| *k).collect();
+				old.into_iter().for_each(|k| all.remove(k));
 				let key = all.add(side, &s.peer, &s.id, copy.clone());
 				self.save_names(all);
 				(key, None)
@@ -586,6 +595,44 @@ mod tests {
 		}
 		assert_eq!(copies.all.lock().unwrap().entries.len(), SHOWN + 1);
 		assert!(copies.all.lock().unwrap().entries.values().any(|e| e.id == "half"), "that one can go on");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Cancelled on the device that sends it and sent again, it has another id: the first one's row does not stay for ever.
+	#[test]
+	fn a_copy_that_could_not_begin_makes_room_for_the_next_try() {
+		let dir = dir("again");
+		let copies = Copies::new(&dir);
+		let named = |id: &str, state| Status { name: "Game".into(), ..status(id, state) };
+		let half = Status { folder: Some("/mnt/usb0".into()), ..named("half", State::Paused(Reason::NoDrive)) };
+		copies.status(Side::Host, 1, half);
+		copies.status(Side::Host, 2, Status { peer: "cd".repeat(32), ..named("other", State::Paused(Reason::NoFolder)) });
+		copies.status(Side::Host, 1, named("first", State::Paused(Reason::NoFolder)));
+		copies.status(Side::Host, 1, named("second", State::Paused(Reason::NoFolder)));
+		copies.status(Side::Host, 1, named("third", State::Running));
+		let all = copies.all.lock().unwrap();
+		let ids: Vec<&str> = all.entries.values().map(|e| &e.id[..]).collect();
+		assert_eq!(ids, ["half", "other", "third"], "what has begun and another device's stay");
+		assert_eq!((all.keys.len(), all.spare), (3, 1));
+		drop(all);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Paused while it stood still for another reason (by an order that came late): it stands paused, without a new note.
+	#[test]
+	fn a_pause_that_comes_late_is_shown_and_told_to_nobody() {
+		let dir = dir("late-pause");
+		let copies = Copies::new(&dir);
+		let at = |state| Status { folder: Some("/data".into()), ..status("a", state) };
+		copies.status(Side::Host, 1, at(State::Running));
+		copies.status(Side::Host, 1, at(State::Paused(Reason::NoSpace)));
+		let news = copies.status(Side::Host, 1, at(State::Paused(Reason::Paused)));
+		let list = copies.list();
+		assert_eq!((list.len(), list[0].state), (1, CopyState::Paused(CopyReason::User)));
+		for n in news {
+			let News::Copy(c) = n else { panic!("{n:?}") };
+			assert_eq!(pulsar_console_ui::copy_notice(pulsar_console_ui::Language::English, &c), None);
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

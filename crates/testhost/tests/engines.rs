@@ -1199,6 +1199,47 @@ async fn a_copy_that_could_not_begin_goes_on_from_the_other_side() {
 	let _ = std::fs::remove_dir_all(&shared);
 }
 
+/// Sent again at once after a cancel, it is another copy, with an id of its own. The host hears of the end of the first
+/// one when it had begun; of one that could not begin it hears nothing more, which its list has to allow for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_sent_again_after_a_cancel_is_a_new_one() {
+	let host = HostCopies::default();
+	let mut o = RigOptions::new(Codec::H264);
+	let shared = scratch();
+	o.files = Some(pulsar_host_engine::FsRoots(vec![("d".into(), shared.clone())], vec![]));
+	o.copies = Some(host.clone());
+	let Some(rig) = rig(o).await else { return };
+	let big = rig.dir.join("big.pkg");
+	std::fs::write(&big, vec![7u8; 60 << 20]).unwrap();
+	let copies = ClientCopies::default();
+	let mut p = rig.params();
+	p.copies = Some(copies.params(&rig.dir));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(Rec::default())).await.unwrap();
+	let send = |dest: &str| copies.get().send(vec![Source::path(&big)], dest);
+
+	let first = send("d");
+	until("some of it", Duration::from_secs(30), || host.has(|s| s.id == first && s.bytes > 0)).await;
+	copies.get().cancel(&first);
+	let second = send("d");
+	assert_ne!(first, second);
+	until("the second one", Duration::from_secs(60), || host.has(|s| s.id == second && s.state == State::Done)).await;
+	until("the end of the first", Duration::from_secs(10), || host.has(|s| s.id == first && s.state == State::Failed(Reason::Cancelled))).await;
+	assert_eq!(tree(&shared).into_keys().collect::<Vec<_>>(), [PathBuf::from("big.pkg")], "no half file");
+
+	let first = send("d/later");
+	let stands = |id: &str| host.has(|s| s.id == id && s.state == State::Paused(Reason::NoFolder));
+	until("it stands", Duration::from_secs(20), || stands(&first)).await;
+	copies.get().cancel(&first);
+	let second = send("d/later");
+	assert_ne!(first, second);
+	until("the second one stands", Duration::from_secs(20), || stands(&second)).await;
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	assert!(!host.has(|s| s.id == first && matches!(s.state, State::Failed(_))));
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&shared);
+}
+
 /// The device that is asked goes away without an answer: the host's list does not say for ever that it is being asked.
 /// It still asks its user when it is back (the host hears of that with the answer), and only the first answer counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1669,14 +1710,44 @@ async fn a_copy_cancelled_without_its_drive_leaves_nothing_on_it() {
 	let stands = |s: &Status| matches!(s.state, State::Paused(_));
 	until("it stops", Duration::from_secs(5), || host.has(stands) && copies.has(stands)).await;
 	copies.get().cancel(&id);
-	until("given up", Duration::from_secs(10), || transfer::stored(&rig.dir.join("host-transfers")).is_empty()).await;
-	assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 1, "the half file cannot be reached");
+	let given_up = || transfer::stored(&rig.dir.join("host-transfers")).is_empty();
+	until("given up", Duration::from_secs(10), given_up).await;
+	let half = |ending: &str| std::fs::read_dir(&drive).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(ending));
+	assert!(half(".part"), "the half file cannot be reached");
 	run("mount", &["--bind", &d, &u]);
 	let one = rig.dir.join("one.txt");
 	std::fs::write(&one, b"1").unwrap();
 	copies.get().send(vec![Source::path(&one)], "mnt/usb0");
 	until("the next one", Duration::from_secs(20), || host.has(|s| s.state == State::Done)).await;
 	assert_eq!(tree(&drive).into_keys().collect::<Vec<_>>(), [PathBuf::from("one.txt")]);
+
+	// The same with small files. (It takes some tries to pull the drive out in the middle of one.)
+	let small = rig.dir.join("small");
+	std::fs::create_dir_all(&small).unwrap();
+	for i in 0..100 {
+		std::fs::write(small.join(format!("{i}.bin")), vec![i as u8; 4 << 20]).unwrap();
+	}
+	let mut caught = false;
+	for _ in 0..30 {
+		let id = copies.get().send(vec![Source::path(&small)], "mnt/usb0");
+		until("a small file", Duration::from_secs(60), || half(".tmp")).await;
+		run("umount", &["-l", &u]);
+		until("it stops", Duration::from_secs(5), || host.has(|s| s.id == id && stands(s)) && copies.has(|s| s.id == id && stands(s))).await;
+		copies.get().cancel(&id);
+		until("given up", Duration::from_secs(10), given_up).await;
+		caught = half(".tmp");
+		run("mount", &["--bind", &d, &u]);
+		if caught {
+			break;
+		}
+		std::fs::remove_dir_all(drive.join("small")).unwrap();
+	}
+	assert!(caught, "no half file was left in any try");
+	let two = rig.dir.join("two.txt");
+	std::fs::write(&two, b"2").unwrap();
+	let id = copies.get().send(vec![Source::path(&two)], "mnt/usb0");
+	until("the next one", Duration::from_secs(20), || host.has(|s| s.id == id && s.state == State::Done)).await;
+	assert!(!half(".tmp") && !half(".part"));
 	client.disconnect().await;
 	rig.host.stop().await;
 	run("umount", &["-l", &u]);
