@@ -62,7 +62,7 @@ pub enum Action {
     CancelConnect, Disconnect,
     SubmitPassword(String), SubmitPin(String),
     HostStart, HostStop,
-    AllowIncoming, DenyIncoming,
+    AllowIncoming(u32), AllowIncomingViewOnly(u32), DenyIncoming(u32),   // the request's id
     SetSetting(SettingChange),
     ForgetHost { id: String }, RenameHost { id: String, name: String },
     Exit,
@@ -117,7 +117,8 @@ All state and settings types derive `Clone`, `Debug`, `PartialEq` and `Default`.
 - `FpsPref` variants are `F30` / `F60` / `F120`.
 - `ClientState::NeedPin` + `Action::SubmitPin`: the host's two-factor code (6 digits).
 - `HostState::Running` got `otp` (one-time password shown next to the ID) and `incoming`
-  (a device waiting for Allow / Deny), with `Action::AllowIncoming` / `DenyIncoming`.
+  (a device waiting for Allow / Deny: `IncomingRequest`), with `Action::AllowIncoming` / `DenyIncoming`.
+  An answer carries the id of the request that was on screen; the prompt takes none in its first 0.7 s.
 - `AppState::now_unix`: the UI has no clock, so the "2 h ago" labels need it.
 - `Ui::stream_pad`, `Ui::invalidate`, `Ui::screen`, `Ui::focus_rect`.
 

@@ -327,7 +327,6 @@ pub fn busy_state() -> AppState {
 			session: None,
 			otp: Some(String::from("kfw3-9hpa")),
 			incoming: None,
-			incoming_pair: false,
 			address: Some(String::from("192.168.1.20:52310")),
 		},
 		saved: vec![

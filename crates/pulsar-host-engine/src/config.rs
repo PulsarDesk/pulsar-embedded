@@ -233,6 +233,8 @@ pub type EventSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
 #[derive(Clone, Debug)]
 pub struct ApprovalRequest {
 	pub peer: String,
+	/// Whom the request counts against, for a limit on open requests.
+	pub source: crate::throttle::Source,
 	/// The client sent a (wrong) password before the prompt.
 	pub tried_password: bool,
 	/// `Some(name)`: not a connection but a pairing request from a session that is already in

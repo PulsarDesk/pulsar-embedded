@@ -1270,7 +1270,6 @@ fn hosting_and_exit() {
 			session: None,
 			otp: None,
 			incoming: None,
-			incoming_pair: false,
 			address: None,
 		}
 	});
@@ -1281,7 +1280,7 @@ fn hosting_and_exit() {
 	// Somebody asks to connect: Deny has the focus, Right + Cross allows.
 	rig.set(|s| {
 		if let HostState::Running { incoming, .. } = &mut s.host {
-			*incoming = Some(String::from("Gaming PC"));
+			*incoming = Some(IncomingRequest { id: 1, peer: String::from("Gaming PC"), pair: false });
 		}
 	});
 	assert_eq!(rig.ui.screen(), Screen::Incoming);
@@ -1289,7 +1288,7 @@ fn hosting_and_exit() {
 	rig.press(buttons::RIGHT);
 	rig.press(buttons::RIGHT);
 	rig.press(buttons::CROSS);
-	assert_eq!(rig.take(), vec![Action::AllowIncoming]);
+	assert_eq!(rig.take(), vec![Action::AllowIncoming(1)]);
 	assert_eq!(
 		rig.ui.screen(),
 		Screen::Home,
@@ -1321,48 +1320,46 @@ fn hosting_and_exit() {
 	// A second request, denied with Circle.
 	rig.set(|s| {
 		if let HostState::Running { incoming, .. } = &mut s.host {
-			*incoming = Some(String::from("Steam Deck"));
+			*incoming = Some(IncomingRequest { id: 2, peer: String::from("Steam Deck"), pair: false });
 		}
 	});
+	rig.wait(700);
 	rig.press(buttons::CIRCLE);
-	assert_eq!(rig.take(), vec![Action::DenyIncoming]);
+	assert_eq!(rig.take(), vec![Action::DenyIncoming(2)]);
 
 	// A third one, let in to watch: the middle button.
 	rig.set(|s| {
 		if let HostState::Running { incoming, .. } = &mut s.host {
-			*incoming = Some(String::from("Phone"));
+			*incoming = Some(IncomingRequest { id: 3, peer: String::from("Phone"), pair: false });
 		}
 	});
+	rig.wait(700);
 	rig.press(buttons::RIGHT);
 	rig.press(buttons::CROSS);
-	assert_eq!(rig.take(), vec![Action::AllowIncomingViewOnly]);
+	assert_eq!(rig.take(), vec![Action::AllowIncomingViewOnly(3)]);
 
 	// A pairing request: Deny / Pair, no view only.
 	rig.set(|s| {
 		if let HostState::Running {
 			incoming,
-			incoming_pair,
 			..
 		} = &mut s.host
 		{
-			*incoming = Some(String::from("Tablet"));
-			*incoming_pair = true;
+			*incoming = Some(IncomingRequest { id: 4, peer: String::from("Tablet"), pair: true });
 		}
 	});
 	assert_eq!(rig.ui.screen(), Screen::Incoming);
 	rig.press(buttons::RIGHT);
 	rig.press(buttons::RIGHT);
 	rig.press(buttons::CROSS);
-	assert_eq!(rig.take(), vec![Action::AllowIncoming]);
+	assert_eq!(rig.take(), vec![Action::AllowIncoming(4)]);
 	rig.set(|s| {
 		if let HostState::Running {
 			incoming,
-			incoming_pair,
 			..
 		} = &mut s.host
 		{
 			*incoming = None;
-			*incoming_pair = false;
 		}
 	});
 
@@ -1741,8 +1738,7 @@ fn an_unanswered_request_denies_itself_after_30_seconds() {
 			relay_ok: true,
 			session: None,
 			otp: None,
-			incoming: Some(String::from("Phone")),
-			incoming_pair: false,
+			incoming: Some(IncomingRequest { id: 1, peer: String::from("Phone"), pair: false }),
 			address: None,
 		}
 	});
@@ -1751,6 +1747,55 @@ fn an_unanswered_request_denies_itself_after_30_seconds() {
 	assert!(rig.take().is_empty(), "not yet");
 	assert_eq!(rig.ui.screen(), Screen::Incoming);
 	rig.wait(1_500);
-	assert_eq!(rig.take(), vec![Action::DenyIncoming]);
+	assert_eq!(rig.take(), vec![Action::DenyIncoming(1)]);
 	assert_eq!(rig.ui.screen(), Screen::Home);
+}
+
+fn ask(rig: &mut Rig, id: u32, peer: &str) {
+	rig.set_now(|s| {
+		s.host = HostState::Running {
+			id: None,
+			name: String::from("PS5"),
+			relay_ok: true,
+			session: None,
+			otp: None,
+			incoming: Some(IncomingRequest { id, peer: peer.into(), pair: false }),
+			address: None,
+		}
+	});
+}
+
+/// A request that takes another one's place just before the press gets neither its answer nor its focus.
+#[test]
+fn an_answer_is_for_the_request_on_screen() {
+	let mut rig = Rig::new(empty_state());
+	ask(&mut rig, 1, "Laptop");
+	rig.wait(1000);
+	// Allow has the focus for the laptop.
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::RIGHT);
+	// The laptop leaves, a stranger is next, and the press comes right then.
+	ask(&mut rig, 2, "Stranger");
+	rig.tap(buttons::CROSS);
+	rig.tap(buttons::CIRCLE);
+	assert!(rig.take().is_empty(), "the press was not for this one");
+	assert_eq!(rig.ui.screen(), Screen::Incoming);
+	// Later: the focus starts on Deny again.
+	rig.wait(1000);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::DenyIncoming(2)]);
+
+	// The same device asks again: a new request, not the one answered.
+	ask(&mut rig, 3, "Stranger");
+	assert_eq!(rig.ui.screen(), Screen::Incoming);
+	rig.wait(1000);
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::RIGHT);
+	rig.press(buttons::CROSS);
+	assert_eq!(rig.take(), vec![Action::AllowIncoming(3)]);
+
+	// Nobody answers: denied by its own id.
+	ask(&mut rig, 4, "Stranger");
+	rig.wait(31_000);
+	assert_eq!(rig.take(), vec![Action::DenyIncoming(4)]);
 }

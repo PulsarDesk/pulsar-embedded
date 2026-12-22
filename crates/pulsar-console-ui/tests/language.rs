@@ -120,26 +120,24 @@ fn turkish_walkthrough() {
 	// Incoming request, then a pairing request.
 	rig.set(|st| {
 		if let HostState::Running { incoming, .. } = &mut st.host {
-			*incoming = Some(String::from("Gaming PC"));
+			*incoming = Some(IncomingRequest { id: 1, peer: String::from("Gaming PC"), pair: false });
 		}
 	});
 	assert_eq!(rig.ui.screen(), Screen::Incoming);
 	rig.set(|st| {
-		if let HostState::Running { incoming_pair, .. } = &mut st.host {
-			*incoming_pair = true;
+		if let HostState::Running { incoming: Some(incoming), .. } = &mut st.host {
+			incoming.pair = true;
 		}
 	});
 	rig.press(buttons::CIRCLE);
 	rig.set(|st| {
 		if let HostState::Running {
 			incoming,
-			incoming_pair,
 			session,
 			..
 		} = &mut st.host
 		{
 			*incoming = None;
-			*incoming_pair = false;
 			*session = Some(HostSession {
 				peer: String::from("Gaming PC"),
 				codec: String::from("HEVC"),

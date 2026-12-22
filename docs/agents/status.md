@@ -30,6 +30,11 @@ See the README's "Known limitations".
   their own; it grants no access.
 - A client without control gets no files, clipboard or launches, and pairs only when the person at the console says
   yes. Controls taken from a device stay taken when it connects again unasked, until they are given back.
+- Allow / Deny: requests queue, oldest first (`ps5/host/src/approvals.rs`), and an answer carries the id of the
+  request on screen. At most 2 requests per source and 4 in all within 30 s; the prompt takes no press in its
+  first 0.7 s. The title is not involved: the prompt is drawn and answered inside `host.elf`.
+- Received files (`ps5/host/src/received.rs`): 10 GB, 1000 files, 2 GB of storage stay free. A refused sender reads
+  why in the chat.
 - File manager: `/data/pulsar-ps5` is hidden; received files are the top folder `received`.
 
 ## 2026-12-04: watch-only sessions (desktop issue #19; untested on the console)

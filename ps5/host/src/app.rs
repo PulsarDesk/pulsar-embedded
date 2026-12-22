@@ -36,8 +36,8 @@ pub trait HostControl: Send + Sync + 'static {
 	fn state(&self) -> HostState;
 	fn start(&self);
 	fn stop(&self);
-	/// The operator's answer to a device waiting for approval (`view_only`: let it watch).
-	fn answer(&self, allow: bool, view_only: bool);
+	/// The operator's answer to the waiting request `id` (`view_only`: let it watch). Ignored when that request is gone.
+	fn answer(&self, id: u32, allow: bool, view_only: bool);
 	/// Who may connect without the one-time password: unattended access, the fixed password.
 	fn access(&self) -> (bool, Option<String>);
 	fn set_access(&self, unattended: bool, password: Option<String>);
@@ -921,47 +921,6 @@ struct RelayWatch {
 	again: tokio::sync::Notify,
 }
 
-/// Files the streamed host sends (`DataMsg::FileBegin` / `FileChunk` / `FileEnd`), written to `received/` in
-/// the app's folder as they come.
-#[derive(Default)]
-pub(crate) struct Incoming {
-	open: std::collections::HashMap<u32, (String, std::fs::File)>,
-}
-
-impl Incoming {
-	pub(crate) fn begin(&mut self, id: u32, name: &str, size: u64, dir: &std::path::Path) {
-		// Only the file's own name, never a path from the other side.
-		let name: String = name.rsplit(['/', '\\']).next().unwrap_or("file").chars().filter(|c| !c.is_control()).take(120).collect();
-		let name = if name.is_empty() || name == "." || name == ".." { String::from("file") } else { name };
-		let folder = dir.join("received");
-		let _ = std::fs::create_dir_all(&folder);
-		let mut path = folder.join(&name);
-		let mut n = 1;
-		while path.exists() {
-			path = folder.join(format!("{n}-{name}"));
-			n += 1;
-		}
-		match std::fs::File::create(&path) {
-			Ok(f) => {
-				log!("client: receiving {name} ({size} bytes)");
-				self.open.insert(id, (path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(name), f));
-			}
-			Err(e) => log!("client: cannot save {name}: {e}"),
-		}
-	}
-
-	pub(crate) fn chunk(&mut self, id: u32, data: &[u8]) {
-		if let Some((_, f)) = self.open.get_mut(&id) {
-			use std::io::Write;
-			let _ = f.write_all(data);
-		}
-	}
-
-	pub(crate) fn end(&mut self, id: u32) -> Option<String> {
-		self.open.remove(&id).map(|(name, _)| name)
-	}
-}
-
 /// The relay in use: the one in the settings, or this console's own while it runs one.
 pub fn effective_relay(s: &Settings) -> String {
 	if s.local_relay {
@@ -1174,7 +1133,7 @@ struct Brain {
 	/// The session's chat and the files the host sent (shown in the stream menu).
 	chat: Vec<pulsar_console_ui::ChatLine>,
 	received: Vec<String>,
-	files: Incoming,
+	files: crate::received::Incoming,
 	/// The relay asked this client for a password (`Some(wrong)`), from a connection attempt.
 	client_relay_ask: Option<bool>,
 	relay_watch: Arc<RelayWatch>,
@@ -1342,6 +1301,13 @@ fn error_text(e: &ClientError) -> String {
 }
 
 impl Brain {
+	/// A file the streamed host sends was refused: the host reads why in the chat.
+	fn refuse_file(&self, why: Option<&'static str>) {
+		if let (Some(why), Conn::Live { client, .. }) = (why, &self.conn) {
+			client.send_data(DataMsg::Chat(why.into()));
+		}
+	}
+
 	fn now_ms(&self) -> u64 {
 		self.started.elapsed().as_millis() as u64
 	}
@@ -2366,10 +2332,16 @@ impl Brain {
 						log!("client: chat from the host ({} chars)", text.len());
 						self.chat.push(pulsar_console_ui::ChatLine { mine: false, text });
 					}
-					ClientEvent::Data(DataMsg::FileBegin { id, name, size, .. }) => self.files.begin(id, &name, size, &self.opts.dir),
-					ClientEvent::Data(DataMsg::FileChunk { id, data, .. }) => self.files.chunk(id, &data),
+					ClientEvent::Data(DataMsg::FileBegin { id, name, size, .. }) => {
+						let refused = self.files.begin(0, id, &name, size, &self.opts.dir);
+						self.refuse_file(refused);
+					}
+					ClientEvent::Data(DataMsg::FileChunk { id, data, .. }) => {
+						let refused = self.files.chunk(0, id, &data);
+						self.refuse_file(refused);
+					}
 					ClientEvent::Data(DataMsg::FileEnd { id }) => {
-						if let Some(name) = self.files.end(id) {
+						if let Some(name) = self.files.end(0, id) {
 							log!("client: received a file: {name}");
 							self.received.push(name);
 						}
@@ -2486,9 +2458,9 @@ impl Brain {
 			}
 			Action::HostStart => self.host.start(),
 			Action::HostStop => self.host.stop(),
-			Action::AllowIncoming => self.host.answer(true, false),
-			Action::AllowIncomingViewOnly => self.host.answer(true, true),
-			Action::DenyIncoming => self.host.answer(false, false),
+			Action::AllowIncoming(id) => self.host.answer(id, true, false),
+			Action::AllowIncomingViewOnly(id) => self.host.answer(id, true, true),
+			Action::DenyIncoming(id) => self.host.answer(id, false, false),
 			// A split screen's stream menu: the picture settings of the menu's session only.
 			Action::SessionSetting(change) if self.split_on() && session_change(&change) => {
 				let pane = self.menu_pane();
@@ -3744,7 +3716,7 @@ pub async fn run(current: Current, mut events: mpsc::Receiver<Event>, host: Arc<
 		split_shown: [0; 4],
 		chat: Vec::new(),
 		received: Vec::new(),
-		files: Incoming::default(),
+		files: crate::received::Incoming::default(),
 		client_relay_ask: None,
 		relay_watch: watch_relay(effective_relay(&settings)),
 		menu_fx: MenuFx::default(),

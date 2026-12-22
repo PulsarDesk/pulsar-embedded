@@ -53,7 +53,7 @@ fn uploaded_rectangles_always_equal_a_full_redraw() {
 	});
 	rig.set_now(|s| {
 		if let HostState::Running { incoming, .. } = &mut s.host {
-			*incoming = Some(String::from("Gaming PC"));
+			*incoming = Some(IncomingRequest { id: 1, peer: String::from("Gaming PC"), pair: false });
 		}
 	});
 	rig.wait(100);

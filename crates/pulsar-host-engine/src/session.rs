@@ -959,8 +959,15 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 				allowed.clone(),
 				ctx.out.clone(),
 				{
-					let host = host.clone();
-					Box::new(move |req| host.gate.ask(req))
+					let (host, peer) = (host.clone(), peer.clone());
+					Box::new(move |name| {
+						host.gate.ask(crate::config::ApprovalRequest {
+							peer: peer.clone(),
+							source: src.clone(),
+							tried_password: false,
+							pairing: Some(name),
+						})
+					})
 				},
 			),
 			on_peer_name: Box::new({

@@ -50,7 +50,7 @@ impl Secret {
 
 /// Whom a guess is counted against.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Source {
+pub enum Source {
 	/// The static key of a device this host knows: paired, or it proved the connect password or a
 	/// 2FA code before.
 	Known([u8; 32]),
@@ -61,6 +61,11 @@ pub(crate) enum Source {
 }
 
 impl Source {
+	/// A device this host knows by its key.
+	pub fn known(&self) -> bool {
+		matches!(self, Source::Known(_))
+	}
+
 	/// `known`: the client's key when this host knows the device. `id`: its relay ID (0 = none).
 	pub(crate) fn new(known: Option<[u8; 32]>, id: u32, ip: Option<IpAddr>) -> Self {
 		if let Some(key) = known {
@@ -103,7 +108,7 @@ struct State {
 pub(crate) struct Throttle(Mutex<State>);
 
 fn budget_key(secret: Secret, src: &Source) -> (Secret, Option<Source>) {
-	(secret, matches!(src, Source::Known(_)).then(|| src.clone()))
+	(secret, src.known().then(|| src.clone()))
 }
 
 impl Throttle {

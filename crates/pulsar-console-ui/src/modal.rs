@@ -627,10 +627,9 @@ impl Ui {
 
 	/// The "allow this device?" prompt: Deny has the focus first, Circle denies.
 	pub(crate) fn incoming_input(&mut self, ev: Ev) {
-		let Some(peer) = self.incoming().map(str::to_string) else {
+		let Some((id, pair)) = self.incoming().map(|r| (r.id, r.pair)) else {
 			return;
 		};
-		let pair = self.incoming_pair();
 		let last = if pair { PAIR_LABELS.len() } else { INCOMING_LABELS.len() } - 1;
 		let focus = self.flow.incoming_focus.min(last);
 		let answer = match ev {
@@ -642,16 +641,17 @@ impl Ui {
 				self.flow.incoming_focus = (focus + 1).min(last);
 				None
 			}
+			Ev::Press(_) if !self.incoming_armed() => None,
 			Ev::Press(buttons::CROSS) => Some(match (pair, focus) {
-				(_, 0) => Action::DenyIncoming,
-				(false, 1) => Action::AllowIncomingViewOnly,
-				_ => Action::AllowIncoming,
+				(_, 0) => Action::DenyIncoming(id),
+				(false, 1) => Action::AllowIncomingViewOnly(id),
+				_ => Action::AllowIncoming(id),
 			}),
-			Ev::Press(buttons::CIRCLE) => Some(Action::DenyIncoming),
+			Ev::Press(buttons::CIRCLE) => Some(Action::DenyIncoming(id)),
 			_ => None,
 		};
 		if let Some(action) = answer {
-			self.flow.answered = Some(peer);
+			self.flow.answered = Some(id);
 			self.flow.incoming_focus = 0;
 			self.act(action);
 		}
@@ -659,9 +659,8 @@ impl Ui {
 
 	pub(crate) fn draw_modal(&self, s: &mut Scene) -> Option<FocusTarget> {
 		let l = s.lang;
-		if let Some(peer) = self.incoming() {
-			let pair = self.incoming_pair();
-			let labels: &[(&str, Btn)] = if pair { &PAIR_LABELS } else { &INCOMING_LABELS };
+		if let Some(IncomingRequest { peer, pair, .. }) = self.incoming() {
+			let labels: &[(&str, Btn)] = if *pair { &PAIR_LABELS } else { &INCOMING_LABELS };
 			let sel = self.flow.incoming_focus.min(labels.len() - 1);
 			let left = self.incoming_secs_left();
 			// Deny shows its countdown, as on the desktop: "Deny (30)".
@@ -670,7 +669,7 @@ impl Ui {
 				.enumerate()
 				.map(|(i, (t, b))| (if i == 0 { format!("{} ({left})", tr(l, t)) } else { tr(l, t).to_string() }, *b))
 				.collect();
-			let (title, body) = if pair {
+			let (title, body) = if *pair {
 				(
 					trf(l, "Pair with {}?", &[peer]),
 					tr(l, "It will connect to this PS5 without a password and without asking. You can forget it in Settings \u{203a} Hosting."),

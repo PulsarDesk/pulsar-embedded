@@ -248,7 +248,7 @@ impl Gate {
 		let mut approval = self
 			.approver
 			.as_ref()
-			.map(|a| a(ApprovalRequest { peer: peer.to_string(), tried_password, pairing: None }));
+			.map(|a| a(ApprovalRequest { peer: peer.to_string(), source: src.clone(), tried_password, pairing: None }));
 		let total = tokio::time::Instant::now() + RACE_TOTAL;
 		let mut idle = tokio::time::Instant::now() + RACE_IDLE;
 		loop {

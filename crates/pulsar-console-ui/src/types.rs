@@ -166,11 +166,11 @@ pub enum Action {
 	SubmitPin(String),
 	HostStart,
 	HostStop,
-	/// Answer to `HostState::Running { incoming: Some(..) }`.
-	AllowIncoming,
+	/// Answer to `HostState::Running { incoming: Some(..) }`: the id of the request that was on screen.
+	AllowIncoming(u32),
 	/// Let it in to watch: its controller does nothing here. Not offered for a pairing request.
-	AllowIncomingViewOnly,
-	DenyIncoming,
+	AllowIncomingViewOnly(u32),
+	DenyIncoming(u32),
 	SetSetting(SettingChange),
 	/// A split screen's stream menu changed a setting of its own session only (`AppState::session_settings`).
 	SessionSetting(SettingChange),
@@ -597,6 +597,17 @@ pub struct HostWatcher {
 	pub blocked: bool,
 }
 
+/// A device that waits for Allow / Deny.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncomingRequest {
+	/// Another request has another id, also one of the same device.
+	pub id: u32,
+	/// The device's name or ID.
+	pub peer: String,
+	/// It asks to pair (connect without a password from now on), not to connect.
+	pub pair: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum HostState {
 	#[default]
@@ -610,11 +621,8 @@ pub enum HostState {
 		session: Option<HostSession>,
 		/// One-time password to show next to the ID (attended access), if any.
 		otp: Option<String>,
-		/// Name of a device that waits for the operator's Allow / Deny, if any.
-		incoming: Option<String>,
-		/// The waiting device asks to pair (connect without a password from now on), not to
-		/// connect.
-		incoming_pair: bool,
+		/// The device that waits for the operator's Allow / Deny, if any.
+		incoming: Option<IncomingRequest>,
 		/// `ip:port` on the local network (devices there can connect by it), when known.
 		address: Option<String>,
 	},

@@ -76,12 +76,14 @@ pub(crate) struct Flow {
 	pub kb: Option<Keyboard>,
 	/// Focused button of the failed / ended screen.
 	pub status_focus: usize,
-	/// The incoming request that was already answered.
-	pub answered: Option<String>,
+	/// The incoming request that was already answered (its id).
+	pub answered: Option<u32>,
 	/// Focused button of the incoming request (0 = Deny).
 	pub incoming_focus: usize,
 	/// The request on screen and when it showed: unanswered for INCOMING_SECS, it is denied (as on the desktop).
-	pub incoming_since: Option<(String, u64)>,
+	pub incoming_since: Option<(u32, u64)>,
+	/// The request the prompt really shows (no stream or password screen over it) and since when.
+	pub incoming_shown: Option<(u32, u64)>,
 	/// Focused button of the two-factor sheet (0 = Cancel, 1 = Enter code).
 	pub totp_focus: usize,
 	/// The focus of an update / relay notice is on "Later" (it starts on the action, as the console does).
@@ -204,6 +206,8 @@ pub(crate) enum Hit {
 
 /// An Allow / Deny request denies itself after this long unanswered (the desktop app does the same).
 pub(crate) const INCOMING_SECS: u64 = 30;
+/// A prompt takes no answer this long after it appears: the press was meant for what was there before.
+pub(crate) const INCOMING_ARM_MS: u64 = 700;
 
 /// The pointer is hidden after this long without a move.
 const POINTER_SHOW_MS: u64 = 6000;
@@ -556,15 +560,17 @@ impl Ui {
 		}
 
 		// The answered request is forgotten once it is gone, so that the next one shows.
-		if let Some(done) = &self.flow.answered {
-			if self.raw_incoming() != Some(done.as_str()) {
+		if let Some(done) = self.flow.answered {
+			if self.raw_incoming().map(|r| r.id) != Some(done) {
 				self.flow.answered = None;
 			}
 		}
 		// A new request starts its countdown; none: no countdown.
-		match self.incoming().map(str::to_string) {
-			Some(peer) if self.flow.incoming_since.as_ref().map(|s| &s.0) != Some(&peer) => {
-				self.flow.incoming_since = Some((peer, self.now));
+		match self.incoming().map(|r| r.id) {
+			Some(id) if self.flow.incoming_since.map(|s| s.0) != Some(id) => {
+				self.flow.incoming_since = Some((id, self.now));
+				// Never the last one's choice.
+				self.flow.incoming_focus = 0;
 			}
 			Some(_) => {}
 			None => self.flow.incoming_since = None,
@@ -1126,25 +1132,17 @@ impl Ui {
 		}
 	}
 
-	fn raw_incoming(&self) -> Option<&str> {
+	fn raw_incoming(&self) -> Option<&IncomingRequest> {
 		match &self.app.host {
-			HostState::Running {
-				incoming: Some(peer),
-				..
-			} => Some(peer.as_str()),
+			HostState::Running { incoming, .. } => incoming.as_ref(),
 			_ => None,
 		}
 	}
 
-	/// The waiting device asks to pair, not to connect.
-	pub(crate) fn incoming_pair(&self) -> bool {
-		matches!(
-			&self.app.host,
-			HostState::Running {
-				incoming_pair: true,
-				..
-			}
-		)
+	/// The prompt is up long enough to be answered.
+	pub(crate) fn incoming_armed(&self) -> bool {
+		let shown = self.flow.incoming_shown.filter(|s| self.incoming().is_some_and(|r| r.id == s.0));
+		shown.is_some_and(|s| self.now.saturating_sub(s.1) >= INCOMING_ARM_MS)
 	}
 
 	/// Seconds left before the request on screen denies itself.
@@ -1155,23 +1153,23 @@ impl Ui {
 
 	/// An unanswered request is denied when its countdown runs out (like the desktop's Allow / Deny window).
 	fn incoming_tick(&mut self) {
-		let Some(peer) = self.incoming().map(str::to_string) else { return };
+		let id = self.incoming().map(|r| r.id);
+		let shown = id.filter(|_| self.view() == View::Browse);
+		if self.flow.incoming_shown.map(|s| s.0) != shown {
+			self.flow.incoming_shown = shown.map(|id| (id, self.now));
+		}
+		let Some(id) = id else { return };
 		if self.flow.incoming_since.is_some() && self.incoming_secs_left() == 0 {
-			self.flow.answered = Some(peer);
+			self.flow.answered = Some(id);
 			self.flow.incoming_focus = 0;
 			self.flow.incoming_since = None;
-			self.act(Action::DenyIncoming);
+			self.act(Action::DenyIncoming(id));
 		}
 	}
 
 	/// A device waiting for Allow / Deny that was not answered yet.
-	pub(crate) fn incoming(&self) -> Option<&str> {
-		let peer = self.raw_incoming()?;
-		if self.flow.answered.as_deref() == Some(peer) {
-			None
-		} else {
-			Some(peer)
-		}
+	pub(crate) fn incoming(&self) -> Option<&IncomingRequest> {
+		self.raw_incoming().filter(|r| self.flow.answered != Some(r.id))
 	}
 
 	/// Identity of what fills the screen, for the content fade.

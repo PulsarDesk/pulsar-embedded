@@ -301,7 +301,7 @@ fn main() {
 		} = &mut st.host
 		{
 			*session = None;
-			*incoming = Some(String::from("Gaming PC"));
+			*incoming = Some(IncomingRequest { id: 1, peer: String::from("Gaming PC"), pair: false });
 		}
 	});
 	s.shot(&mut rig, "dialog_incoming");

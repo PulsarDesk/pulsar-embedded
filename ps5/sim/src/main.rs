@@ -35,8 +35,7 @@ const H: usize = 1080;
 struct StubHost {
 	running: Mutex<bool>,
 	access: Mutex<(bool, Option<String>)>,
-	incoming: Mutex<Option<String>>,
-	incoming_pair: bool,
+	incoming: Mutex<Option<pulsar_console_ui::IncomingRequest>>,
 	session: bool,
 	paired: Mutex<usize>,
 }
@@ -54,7 +53,6 @@ impl HostControl for StubHost {
 			// Unattended access shows no password.
 			otp: if self.access.lock().unwrap().0 { None } else { Some("96r4-eruy".to_string()) },
 			incoming: self.incoming.lock().unwrap().clone(),
-			incoming_pair: self.incoming_pair,
 			address: Some("192.168.1.50:58418".to_string()),
 		}
 	}
@@ -67,7 +65,7 @@ impl HostControl for StubHost {
 		*self.running.lock().unwrap() = false;
 	}
 
-	fn answer(&self, allow: bool, view_only: bool) {
+	fn answer(&self, _id: u32, allow: bool, view_only: bool) {
 		println!("host: incoming request {}", if !allow { "denied" } else if view_only { "allowed to watch" } else { "allowed" });
 		*self.incoming.lock().unwrap() = None;
 	}
@@ -345,8 +343,7 @@ async fn main() {
 		let host = Arc::new(StubHost {
 			running: Mutex::new(!flag("--host-stopped")),
 			access: Mutex::new((false, None)),
-			incoming: Mutex::new(value("--incoming")),
-			incoming_pair: flag("--incoming-pair"),
+			incoming: Mutex::new(value("--incoming").map(|peer| pulsar_console_ui::IncomingRequest { id: 1, peer, pair: flag("--incoming-pair") })),
 			session: flag("--host-session"),
 			paired: Mutex::new(value("--paired").and_then(|n| n.parse().ok()).unwrap_or(0)),
 		});

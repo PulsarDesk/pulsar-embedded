@@ -19,11 +19,11 @@ use pulsar_core::service::DataMsg;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::config::{Approval, ApprovalRequest, AuthVia};
+use crate::config::{Approval, AuthVia};
 
-/// Asks the person at the host (`None`: the host cannot ask).
+/// Asks the person at the host about pairing the device with this name (`None`: the host cannot ask).
 pub(crate) type Ask = Box<
-	dyn Fn(ApprovalRequest) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Approval> + Send>>> + Send,
+	dyn Fn(String) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Approval> + Send>>> + Send,
 >;
 
 /// The store's file name, next to `config.json`.
@@ -233,8 +233,8 @@ pub(crate) fn remove(path: &Path, key: &[u8; 32]) {
 pub(crate) fn may_pair(via: AuthVia, control: bool) -> bool {
 	match via {
 		AuthVia::Password | AuthVia::OneTime => control,
-		AuthVia::Paired => true,
-		AuthVia::Unattended | AuthVia::Operator | AuthVia::PreAuth => false,
+		// It is on the list already, or the host's user took it off since: then only they put it back.
+		AuthVia::Paired | AuthVia::Unattended | AuthVia::Operator | AuthVia::PreAuth => false,
 	}
 }
 
@@ -296,8 +296,7 @@ pub(crate) fn on_pair(
 					reply(true, "");
 					return;
 				}
-				let request = ApprovalRequest { peer: peer.clone(), tried_password: false, pairing: Some(name.clone()) };
-				let Some(answer) = ask(request) else {
+				let Some(answer) = ask(name.clone()) else {
 					tracing::info!(%peer, ?via, "pairing refused: no password and nobody to ask");
 					*st = State::Done(false, "denied");
 					reply(false, "denied");
@@ -370,7 +369,7 @@ mod tests {
 	fn only_a_password_session_pairs() {
 		assert!(may_pair(AuthVia::OneTime, true));
 		assert!(may_pair(AuthVia::Password, true));
-		assert!(may_pair(AuthVia::Paired, true));
+		assert!(!may_pair(AuthVia::Paired, true), "taken off the list meanwhile");
 		assert!(!may_pair(AuthVia::Unattended, true));
 		assert!(!may_pair(AuthVia::Operator, true));
 		// Its controls are blocked: the person at the host is asked.
@@ -451,8 +450,8 @@ mod tests {
 			let asked = Arc::new(Mutex::new(None));
 			let ask: Ask = {
 				let asked = asked.clone();
-				Box::new(move |req: ApprovalRequest| {
-					*asked.lock().unwrap() = req.pairing.clone();
+				Box::new(move |name: String| {
+					*asked.lock().unwrap() = Some(name);
 					Some(Box::pin(async move { answer }))
 				})
 			};

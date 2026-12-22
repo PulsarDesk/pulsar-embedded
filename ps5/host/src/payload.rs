@@ -103,9 +103,8 @@ struct Status {
 	session: Option<(u64, HostSession)>,
 	/// The devices that came while `session` streams: they watch the same stream (BusyPolicy::Share).
 	others: Vec<(u64, HostSession)>,
-	/// A device waiting for Allow / Deny (to connect, or to pair when the flag is set), and where
-	/// the answer goes.
-	incoming: Option<(String, bool, tokio::sync::oneshot::Sender<Approval>)>,
+	/// The devices waiting for Allow / Deny (to connect or to pair).
+	incoming: crate::approvals::Queue<pulsar_host_engine::Source, Approval>,
 	failed: Option<String>,
 	unattended: bool,
 	password: String,
@@ -119,7 +118,7 @@ struct Status {
 	/// The chat with the connected device, the files it sent and the ones coming in.
 	chat: Vec<pulsar_console_ui::ChatLine>,
 	received: Vec<String>,
-	files: crate::app::Incoming,
+	files: crate::received::Incoming,
 	blocked: bool,
 }
 
@@ -214,6 +213,18 @@ pub(crate) fn local_ip() -> Option<std::net::IpAddr> {
 	sock.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
 }
 
+/// Takes its request off the queue when it goes.
+struct OpenRequest {
+	status: Arc<Mutex<Status>>,
+	id: u32,
+}
+
+impl Drop for OpenRequest {
+	fn drop(&mut self) {
+		self.status.lock().unwrap().incoming.remove(self.id);
+	}
+}
+
 /// The console's host: started and stopped by the app, or just running when there is no app.
 struct HostManager {
 	status: Arc<Mutex<Status>>,
@@ -236,7 +247,7 @@ impl HostManager {
 
 impl HostManager {
 	fn events(&self) -> EventSink {
-		let (status, current) = (self.status.clone(), self.current.clone());
+		let (status, current, host) = (self.status.clone(), self.current.clone(), Arc::downgrade(&self.host));
 		Arc::new(move |ev: HostEvent| {
 			log!("{ev:?}");
 			// With the app on screen its home screen says all of this: no toasts over it.
@@ -308,6 +319,7 @@ impl HostManager {
 					}
 				}
 				HostEvent::SessionEnded { session, .. } => {
+					st.files.forget(session);
 					if st.session.as_ref().is_some_and(|(id, _)| *id == session) {
 						// The first watcher (if any) is the one shown now; it gets the stream when it asks again.
 						st.session = if st.others.is_empty() { None } else { Some(st.others.remove(0)) };
@@ -323,18 +335,30 @@ impl HostManager {
 				}
 				// No clipboard on a PS5: the text shows in the chat.
 				HostEvent::Clipboard { text, .. } => st.chat.push(pulsar_console_ui::ChatLine { mine: false, text }),
-				HostEvent::File { msg, .. } => {
+				HostEvent::File { session, msg } => {
 					use pulsar_client_engine::pulsar_core::service::DataMsg;
-					match msg {
-						DataMsg::FileBegin { id, name, size, .. } => st.files.begin(id, &name, size, std::path::Path::new(DIR)),
-						DataMsg::FileChunk { id, data, .. } => st.files.chunk(id, &data),
+					let refused = match msg {
+						DataMsg::FileBegin { id, name, size, .. } => st.files.begin(session, id, &name, size, std::path::Path::new(DIR)),
+						DataMsg::FileChunk { id, data, .. } => st.files.chunk(session, id, &data),
 						DataMsg::FileEnd { id } => {
-							if let Some(name) = st.files.end(id) {
+							if let Some(name) = st.files.end(session, id) {
 								notify(&format!("Pulsar: received {name}"));
 								st.received.push(name);
 							}
+							None
 						}
-						_ => {}
+						_ => None,
+					};
+					// Uploads have no answer of their own: the sender reads it in the chat. After `status` is free:
+					// others take the host first.
+					if let Some(why) = refused {
+						notify(&format!("Pulsar: {why}"));
+						drop(st);
+						if let Some(host) = host.upgrade() {
+							if let Some(host) = host.lock().unwrap().as_ref() {
+								host.say(session, DataMsg::Chat(why.into()));
+							}
+						}
 					}
 				}
 				_ => {}
@@ -356,14 +380,24 @@ impl HostManager {
 					}
 					return std::future::pending::<Approval>().await;
 				}
-				let (tx, rx) = tokio::sync::oneshot::channel();
-				let (shown, pairing) = match &request.pairing {
-					Some(name) if !name.trim().is_empty() => (name.clone(), true),
-					Some(_) => (request.peer.clone(), true),
-					None => (request.peer.clone(), false),
+				// A pairing device names itself: its ID or address stays next to that name.
+				let pairing = request.pairing.is_some();
+				let shown = match request.pairing.as_deref().map(crate::approvals::clean_name) {
+					Some(name) if !name.is_empty() && name != request.peer => format!("{name} ({})", request.peer),
+					_ => request.peer.clone(),
 				};
-				// One prompt at a time: a newer request replaces (and so refuses) an older one.
-				status.lock().unwrap().incoming = Some((shown, pairing, tx));
+				let known = request.source.known();
+				let added = status.lock().unwrap().incoming.add(request.source, known, shown, pairing, std::time::Instant::now());
+				let Some((id, rx)) = added else {
+					log!("approval: too many requests, {} is not asked about", request.peer);
+					if pairing {
+						return Approval::Deny;
+					}
+					// Its password is still the way in.
+					return std::future::pending::<Approval>().await;
+				};
+				// Off the screen however this ends (the engine drops the future when the client leaves).
+				let _open = OpenRequest { status: status.clone(), id };
 				let answer = rx.await.unwrap_or(Approval::Deny);
 				log!("{} for {}: {answer:?}", if pairing { "pairing" } else { "approval" }, request.peer);
 				answer
@@ -419,8 +453,8 @@ impl HostManager {
 			(String::from("received"), std::path::Path::new(DIR).join("received")),
 		], [
 			// This app's folder (keys, passwords, wake credentials, logs, dumps of the screen); its received files are
-			// the root above. And other tools' secrets.
-			DIR, "/data/ps5upload/ava", "/data/ps5upload/smb",
+			// the root above. Its name alone too: a mount can show it under another parent. And other tools' secrets.
+			DIR, "pulsar-ps5", "/data/ps5upload/ava", "/data/ps5upload/smb",
 		].map(std::path::PathBuf::from).to_vec());
 		// Who this host is for the clients' lists: the console user's picture, small.
 		let avatar = ps5_input::user::foreground()
@@ -464,7 +498,7 @@ impl HostManager {
 		st.id = None;
 		st.session = None;
 		st.others.clear();
-		st.incoming = None;
+		st.incoming.clear();
 	}
 }
 
@@ -494,8 +528,7 @@ impl HostControl for HostManager {
 				..s.clone()
 			}),
 			otp: (!st.otp.is_empty()).then(|| st.otp.clone()),
-			incoming: st.incoming.as_ref().map(|(peer, _, _)| peer.clone()),
-			incoming_pair: st.incoming.as_ref().is_some_and(|(_, pair, _)| *pair),
+			incoming: st.incoming.front().map(|r| pulsar_console_ui::IncomingRequest { id: r.id, peer: r.peer.clone(), pair: r.pair }),
 			address: st.address.clone(),
 		}
 	}
@@ -522,20 +555,21 @@ impl HostControl for HostManager {
 			st.id = None;
 			st.session = None;
 		st.others.clear();
-			st.incoming = None;
+			st.incoming.clear();
 		}
 		if let Some(host) = host {
 			self.rt.spawn(host.stop());
 		}
 	}
 
-	fn answer(&self, allow: bool, view_only: bool) {
-		if let Some((_, _, tx)) = self.status.lock().unwrap().incoming.take() {
-			let _ = tx.send(match (allow, view_only) {
-				(false, _) => Approval::Deny,
-				(true, false) => Approval::Allow,
-				(true, true) => Approval::ViewOnly,
-			});
+	fn answer(&self, id: u32, allow: bool, view_only: bool) {
+		let answer = match (allow, view_only) {
+			(false, _) => Approval::Deny,
+			(true, false) => Approval::Allow,
+			(true, true) => Approval::ViewOnly,
+		};
+		if !self.status.lock().unwrap().incoming.answer(id, answer, allow) {
+			log!("approval: request {id} is over, its answer is ignored");
 		}
 	}
 
@@ -877,7 +911,7 @@ impl HostManager {
 			st.relay_ok = false;
 			st.session = None;
 		st.others.clear();
-			st.incoming = None;
+			st.incoming.clear();
 		}
 		let old = self.host.lock().unwrap().take();
 		let (status, slot, events, approver) = (self.status.clone(), self.host.clone(), self.events(), self.approver());
