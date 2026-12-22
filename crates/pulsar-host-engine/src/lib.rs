@@ -32,6 +32,7 @@ mod host;
 pub mod pairing;
 mod session;
 mod stream;
+mod throttle;
 
 pub use backend::{
 	AudioInfo, AudioReader, AudioSource, Backends, Codec, CodecCaps, EncoderControl, Feedback, FrameInfo, FrameReader,

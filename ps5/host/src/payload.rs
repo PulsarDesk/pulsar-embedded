@@ -416,15 +416,12 @@ impl HostManager {
 			(String::from("data"), "/data".into()),
 			(String::from("user"), "/user".into()),
 			(String::from("mnt"), "/mnt".into()),
-		], {
-			// This app's keys and passwords (its received files stay visible), and other tools' secrets.
-			let mut deny: Vec<std::path::PathBuf> = ["identity.key", "client-identity.key", "config.json", "access.json", "paired_devices.json", "client-relay-keys.json", "host-engine.json", "app.json"]
-				.iter()
-				.map(|f| std::path::Path::new(DIR).join(f))
-				.collect();
-			deny.extend(["/data/ps5upload/ava", "/data/ps5upload/smb"].map(std::path::PathBuf::from));
-			deny
-		});
+			(String::from("received"), std::path::Path::new(DIR).join("received")),
+		], [
+			// This app's folder (keys, passwords, wake credentials, logs, dumps of the screen); its received files are
+			// the root above. And other tools' secrets.
+			DIR, "/data/ps5upload/ava", "/data/ps5upload/smb",
+		].map(std::path::PathBuf::from).to_vec());
 		// Who this host is for the clients' lists: the console user's picture, small.
 		let avatar = ps5_input::user::foreground()
 			.ok()

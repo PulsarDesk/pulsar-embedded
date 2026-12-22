@@ -6,7 +6,8 @@
 //! * a session that proved a password (fixed or one-time), or a paired one, pairs at once; one let
 //!   in by unattended access, by the approver or by a reconnect grace pairs only after the person
 //!   at the host says yes to a pairing prompt (the approver with `ApprovalRequest::pairing`);
-//!   a host without an approver says no, and so does a view-only session;
+//!   a host without an approver says no, and so does a view-only session. A session whose controls
+//!   are blocked is asked for too, however it came in: a paired device comes back without a password;
 //! * a paired key skips the password and the approver, not the host's 2FA;
 //! * the list is `paired_devices.json` next to `config.json`, read fresh for every connection,
 //!   so a device forgotten in the app's settings is refused at its next connect.
@@ -27,6 +28,10 @@ pub(crate) type Ask = Box<
 
 /// The store's file name, next to `config.json`.
 pub const FILE: &str = "paired_devices.json";
+/// Keys of clients that once proved the connect password or a 2FA code here (same format). They get
+/// NO access from it, only their own guess budget (`throttle`), so strangers' wrong guesses never
+/// lock out the owner's devices.
+const KNOWN_FILE: &str = "known_clients.json";
 
 /// One trusted client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +149,7 @@ pub fn forget_all(dir: impl AsRef<Path>) -> usize {
 	if n > 0 {
 		s.devices.clear();
 		s.save(&path);
+		let _ = std::fs::remove_file(path.with_file_name(KNOWN_FILE));
 		tracing::info!(n, "pairing: every paired device forgotten");
 	}
 	n
@@ -161,6 +167,10 @@ pub fn forget(dir: impl AsRef<Path>, key_hex: &str) -> bool {
 	let removed = s.devices.len() != before;
 	if removed {
 		s.save(&path);
+		let known = path.with_file_name(KNOWN_FILE);
+		let mut s = TrustStore::load(&known);
+		s.devices.retain(|d| d.key != k);
+		s.save(&known);
 		tracing::info!("pairing: one paired device forgotten");
 	}
 	removed
@@ -169,6 +179,23 @@ pub fn forget(dir: impl AsRef<Path>, key_hex: &str) -> bool {
 pub(crate) fn is_paired(path: &Path, key: &[u8; 32]) -> bool {
 	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 	TrustStore::load(path).is_trusted(key)
+}
+
+/// Does this host know the device (paired, or see [`note_known`])? `path`: the paired list.
+pub(crate) fn is_known(path: &Path, key: &[u8; 32]) -> bool {
+	is_paired(path, key) || is_paired(&path.with_file_name(KNOWN_FILE), key)
+}
+
+/// This client proved the connect password or a 2FA code.
+pub(crate) fn note_known(path: &Path, key: &[u8; 32]) {
+	let path = path.with_file_name(KNOWN_FILE);
+	let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+	let mut s = TrustStore::load(&path);
+	s.add(key, "", "", now_ms());
+	if let Some(d) = s.devices.iter_mut().find(|d| d.key == key_hex(key)) {
+		d.last_seen = now_ms();
+	}
+	s.save(&path);
 }
 
 /// Stamp a connection the pairing let in.
@@ -201,9 +228,14 @@ pub(crate) fn remove(path: &Path, key: &[u8; 32]) {
 	}
 }
 
-/// May a session that came in by `via` pair without anybody being asked?
-pub(crate) fn may_pair(via: AuthVia) -> bool {
-	matches!(via, AuthVia::Password | AuthVia::OneTime | AuthVia::Paired)
+/// May a session that came in by `via` pair without anybody being asked? `control`: it has the
+/// controls now.
+pub(crate) fn may_pair(via: AuthVia, control: bool) -> bool {
+	match via {
+		AuthVia::Password | AuthVia::OneTime => control,
+		AuthVia::Paired => true,
+		AuthVia::Unattended | AuthVia::Operator | AuthVia::PreAuth => false,
+	}
 }
 
 /// One session's pairing state: one decision per session, a repeated request gets the same answer.
@@ -215,12 +247,13 @@ enum State {
 }
 
 /// The session's `DataHandlers::on_pair`. `path` = `None`: this host keeps no list (an
-/// in-memory config). `via` = `None`: a view-only session (it never pairs).
+/// in-memory config). `via` = `None`: a view-only session (it never pairs). `control`: see [`may_pair`].
 pub(crate) fn on_pair(
 	path: Option<PathBuf>,
 	peer: String,
 	pubkey: Option<[u8; 32]>,
 	via: Option<AuthVia>,
+	control: impl Fn() -> bool + Send + 'static,
 	out: mpsc::Sender<DataMsg>,
 	ask: Ask,
 ) -> Box<dyn FnMut(DataMsg) + Send> {
@@ -257,7 +290,7 @@ pub(crate) fn on_pair(
 				};
 				// A key that is paired already only refreshes its name (it may have come in by the reconnect
 				// grace, which by itself would ask the person at the host).
-				if may_pair(via) || is_paired(path, &key) {
+				if may_pair(via, control()) || is_paired(path, &key) {
 					add(path, &key, &name, &peer);
 					*st = State::Done(true, "");
 					reply(true, "");
@@ -335,11 +368,33 @@ mod tests {
 
 	#[test]
 	fn only_a_password_session_pairs() {
-		assert!(may_pair(AuthVia::OneTime));
-		assert!(may_pair(AuthVia::Password));
-		assert!(may_pair(AuthVia::Paired));
-		assert!(!may_pair(AuthVia::Unattended));
-		assert!(!may_pair(AuthVia::Operator));
+		assert!(may_pair(AuthVia::OneTime, true));
+		assert!(may_pair(AuthVia::Password, true));
+		assert!(may_pair(AuthVia::Paired, true));
+		assert!(!may_pair(AuthVia::Unattended, true));
+		assert!(!may_pair(AuthVia::Operator, true));
+		// Its controls are blocked: the person at the host is asked.
+		assert!(!may_pair(AuthVia::OneTime, false));
+		assert!(!may_pair(AuthVia::Password, false));
+	}
+
+	#[test]
+	fn a_known_client_is_not_a_paired_one() {
+		let d = dir("known");
+		let p = path_in(&d);
+		let (a, b) = ([1u8; 32], [2u8; 32]);
+		note_known(&p, &a);
+		assert!(is_known(&p, &a) && !is_paired(&p, &a));
+		assert!(!is_known(&p, &b));
+		add(&p, &b, "Laptop", "x");
+		assert!(is_known(&p, &b));
+		note_known(&p, &b);
+		assert!(forget(&d, &key_hex(&b)));
+		assert!(!is_known(&p, &b) && is_known(&p, &a));
+		add(&p, &b, "Laptop", "x");
+		forget_all(&d);
+		assert!(!is_known(&p, &a));
+		let _ = std::fs::remove_dir_all(&d);
 	}
 
 	#[test]
@@ -349,7 +404,7 @@ mod tests {
 		let key = [7u8; 32];
 		let (tx, mut rx) = mpsc::channel(8);
 		let nobody = || -> Ask { Box::new(|_| None) };
-		let mut h = on_pair(Some(p.clone()), "123 456 789".into(), Some(key), Some(AuthVia::OneTime), tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "123 456 789".into(), Some(key), Some(AuthVia::OneTime), || true, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: "Laptop".into() });
 		h(DataMsg::PairRequest { name: "Laptop".into() });
 		for _ in 0..2 {
@@ -361,25 +416,25 @@ mod tests {
 		assert!(!is_paired(&p, &key));
 
 		// Let in by the approver, and nobody to ask now: no pairing.
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::Operator), tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::Operator), || true, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, ref reason }) if reason == "denied"));
 		assert!(!is_paired(&p, &key));
 
 		// No list, or a client without a static key.
-		let mut h = on_pair(None, "x".into(), Some(key), Some(AuthVia::OneTime), tx.clone(), nobody());
+		let mut h = on_pair(None, "x".into(), Some(key), Some(AuthVia::OneTime), || true, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, ref reason }) if reason == "unsupported"));
 
 		// Already paired: a session let in by the grace refreshes it without asking.
 		add(&p, &key, "Laptop", "x");
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::PreAuth), tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), Some(AuthVia::PreAuth), || true, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: "Laptop 2".into() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: true, .. })));
 		remove(&p, &key);
 
 		// A view-only session never pairs, even with a password behind it.
-		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), None, tx.clone(), nobody());
+		let mut h = on_pair(Some(p.clone()), "x".into(), Some(key), None, || true, tx.clone(), nobody());
 		h(DataMsg::PairRequest { name: String::new() });
 		assert!(matches!(rx.try_recv(), Ok(DataMsg::PairResult { paired: false, .. })));
 		assert!(!is_paired(&p, &key));
@@ -401,7 +456,7 @@ mod tests {
 					Some(Box::pin(async move { answer }))
 				})
 			};
-			let mut h = on_pair(Some(p.clone()), "1 2 3".into(), Some(key), Some(AuthVia::Unattended), tx.clone(), ask);
+			let mut h = on_pair(Some(p.clone()), "1 2 3".into(), Some(key), Some(AuthVia::Unattended), || true, tx.clone(), ask);
 			h(DataMsg::PairRequest { name: "Couch tablet".into() });
 			let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await.unwrap();
 			assert!(matches!(got, Some(DataMsg::PairResult { paired: p, .. }) if p == paired));

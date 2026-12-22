@@ -9,8 +9,9 @@
 //!   persistent connect password (PAKE for current clients, plaintext from old ones);
 //! * else `NeedPassword`, then a race between the approver (if the host has one), further
 //!   password attempts, a 60 s idle limit and a 120 s total limit;
-//! * 5 wrong attempts from one peer lock it out for 5 minutes; 20 wrong guesses in all rotate
-//!   the one-time password;
+//! * wrong guesses are limited per source and in all (see `throttle`): 5 lock a source out for
+//!   5 minutes, 20 wrong passwords rotate the one-time password, and the connect password and the
+//!   2FA code each have a budget that all strangers share;
 //! * with a TOTP secret set, a client that came in by password or unattended access must also
 //!   send the current code.
 //!
@@ -20,7 +21,6 @@
 //! Not here (the apps have them, a console host does not need them yet): same-device
 //! pre-authorisation, reverse connects, view-only approval.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use pulsar_core::service::{self, AuthAttempt, ClientAuth, Credential, TotpReply}
 use pulsar_core::Session;
 
 use crate::config::{Approval, ApprovalRequest, Approver, AuthVia};
+use crate::throttle::{Secret, Source, Throttle};
 
 /// How long the host waits for a client's first message before it drops the session.
 const FIRST_MESSAGE: Duration = Duration::from_secs(60);
@@ -35,14 +36,6 @@ const FIRST_MESSAGE: Duration = Duration::from_secs(60);
 const RACE_IDLE: Duration = Duration::from_secs(60);
 /// …and at the latest after this long.
 const RACE_TOTAL: Duration = Duration::from_secs(120);
-/// Wrong attempts from one peer before it is locked out, the lockout, and the window the
-/// attempts are counted in.
-const MAX_FAILS: u32 = 5;
-const LOCKOUT: Duration = Duration::from_secs(300);
-const FAIL_WINDOW: Duration = Duration::from_secs(600);
-/// Wrong guesses host-wide that force a one-time-password rotation, at most once per cooldown.
-const GLOBAL_FAILS: u32 = 20;
-const GLOBAL_COOLDOWN: Duration = Duration::from_secs(60);
 /// The 2FA step: total time and wrong codes allowed.
 const TOTP_TOTAL: Duration = Duration::from_secs(90);
 const TOTP_MAX_WRONG: u32 = 5;
@@ -50,24 +43,10 @@ const TOTP_MAX_WRONG: u32 = 5;
 /// Why a client was not let in (the `SessionRejected` event's reason).
 pub(crate) type Refusal = &'static str;
 
-#[derive(Default)]
-struct PeerFails {
-	count: u32,
-	window_start: Option<Instant>,
-	locked_until: Option<Instant>,
-}
-
-#[derive(Default)]
-struct ThrottleState {
-	peers: HashMap<String, PeerFails>,
-	global: u32,
-	last_rotation: Option<Instant>,
-}
-
 /// The gate's shared state: credentials and the brute-force throttle.
 pub(crate) struct Gate {
 	otp: Mutex<String>,
-	throttle: Mutex<ThrottleState>,
+	throttle: Throttle,
 	approver: Option<Approver>,
 	/// Called with the new one-time password after each rotation.
 	on_otp: Box<dyn Fn(String) + Send + Sync>,
@@ -81,10 +60,25 @@ pub(crate) struct Policy {
 	pub totp_secret: String,
 }
 
+impl Policy {
+	/// 2FA is asked for everything but the operator's own Allow and a device that passed it moments ago.
+	pub(crate) fn needs_totp(&self, via: AuthVia) -> bool {
+		!self.totp_secret.is_empty() && !matches!(via, AuthVia::Operator | AuthVia::PreAuth)
+	}
+}
+
+/// The result of one password attempt.
+enum Check {
+	Right(AuthVia),
+	Wrong,
+	/// The source is locked out: nothing was checked.
+	Locked,
+}
+
 impl Gate {
 	pub(crate) fn new(one_time_password: bool, approver: Option<Approver>, on_otp: Box<dyn Fn(String) + Send + Sync>) -> Self {
 		let otp = if one_time_password { service::gen_password() } else { String::new() };
-		Self { otp: Mutex::new(otp), throttle: Mutex::new(ThrottleState::default()), approver, on_otp }
+		Self { otp: Mutex::new(otp), throttle: Throttle::default(), approver, on_otp }
 	}
 
 	/// Ask the person at the host, if the host has a way to ask.
@@ -140,75 +134,50 @@ impl Gate {
 		true
 	}
 
-	fn locked_out(&self, peer: &str, now: Instant) -> bool {
-		let mut t = self.throttle.lock().unwrap();
-		match t.peers.get_mut(peer) {
-			Some(p) => match p.locked_until {
-				Some(until) if now < until => true,
-				Some(_) => {
-					// A served lockout starts the count over.
-					*p = PeerFails::default();
-					false
-				}
-				None => false,
-			},
-			None => false,
+	/// Check one attempt against the live credentials, within the `throttle` limits. The empty probe
+	/// ("I have no password yet") is `Wrong` and costs nothing.
+	///
+	/// With the connect password's overall budget used up only the one-time password is checked, so a
+	/// guest holding a code still gets in; the client sees a wrong password.
+	async fn check(&self, attempt: AuthAttempt, session: &mut Session, policy: &Policy, src: &Source) -> Check {
+		if attempt.is_empty() {
+			return Check::Wrong;
 		}
-	}
-
-	/// Count one wrong attempt. Returns `true` when the peer is locked out now.
-	fn fail(&self, peer: &str, now: Instant) -> bool {
-		let (locked, rotate) = {
-			let mut t = self.throttle.lock().unwrap();
-			let p = t.peers.entry(peer.to_string()).or_default();
-			if p.window_start.is_none_or(|s| now.saturating_duration_since(s) > FAIL_WINDOW) {
-				p.window_start = Some(now);
-				p.count = 0;
-			}
-			p.count += 1;
-			let locked = p.count >= MAX_FAILS;
-			if locked {
-				p.locked_until = Some(now + LOCKOUT);
-			}
-			t.global += 1;
-			let rotate = t.global >= GLOBAL_FAILS
-				&& t.last_rotation.is_none_or(|r| now.saturating_duration_since(r) >= GLOBAL_COOLDOWN);
-			if rotate {
-				t.global = 0;
-				t.last_rotation = Some(now);
-			}
-			(locked, rotate)
-		};
-		if rotate {
-			tracing::warn!("many wrong passwords: rotating the one-time password");
-			self.rotate_otp();
+		if !self.throttle.begin(src, Instant::now()) {
+			return Check::Locked;
 		}
-		locked
-	}
-
-	fn clear(&self, peer: &str) {
-		self.throttle.lock().unwrap().peers.remove(peer);
-	}
-
-	/// Check one attempt against the live credentials.
-	async fn check(&self, attempt: AuthAttempt, session: &mut Session, policy: &Policy) -> Option<AuthVia> {
+		let fixed = policy.connect_password.as_str();
+		let paid = !fixed.is_empty() && self.throttle.take(Secret::Password, src, Instant::now());
 		let otp = self.otp();
-		match attempt.verify(session, &otp, &policy.connect_password).await {
+		let via = match attempt.verify(session, &otp, if paid { fixed } else { "" }).await {
 			Credential::Fixed => Some(AuthVia::Password),
 			// Proven against `otp`: only valid if nobody consumed it meanwhile.
 			Credential::OneTime if self.try_consume_otp(&otp) => Some(AuthVia::OneTime),
 			_ => None,
+		};
+		if let Some(via) = via {
+			self.throttle.refund(src);
+			if paid {
+				self.throttle.give_back(Secret::Password, src);
+			}
+			return Check::Right(via);
 		}
+		if self.throttle.wrong_password(Instant::now()) {
+			tracing::warn!("many wrong passwords: rotating the one-time password");
+			self.rotate_otp();
+		}
+		Check::Wrong
 	}
 
 	/// Run the whole gate for one incoming session and put the verdict on the wire. `Ok((via,
 	/// view_only))` = accepted (`Ok` was sent); `Err(why)` = not (`Denied` was sent unless the
 	/// client left). `paired` / `preauthorized`: the client's key is trusted / was let in moments
-	/// ago (see `pairing`, `HostShared::preauthorized`).
+	/// ago (see `pairing`, `HostShared::preauthorized`). `src`: whom its wrong guesses count against.
 	pub(crate) async fn admit(
 		&self,
 		session: &mut Session,
 		peer: &str,
+		src: &Source,
 		policy: &Policy,
 		paired: bool,
 		preauthorized: bool,
@@ -229,7 +198,7 @@ impl Gate {
 			// from the same address cannot lock it out.
 			AuthVia::Paired
 		} else {
-			match self.challenge(first, session, peer, policy).await {
+			match self.challenge(first, session, peer, src, policy).await {
 				Ok((via, watch)) => {
 					view_only = watch;
 					via
@@ -242,16 +211,15 @@ impl Gate {
 				}
 			}
 		};
-		// 2FA for everything but the operator's own Allow and a device that passed it moments ago.
-		if !policy.totp_secret.is_empty() && !matches!(via, AuthVia::Operator | AuthVia::PreAuth) {
-			if let Err(why) = self.totp(session, peer, &policy.totp_secret).await {
+		if policy.needs_totp(via) {
+			if let Err(why) = self.totp(session, src, &policy.totp_secret).await {
 				if why != "client left" {
 					let _ = service::reject(session).await;
 				}
 				return Err(why);
 			}
 		}
-		self.clear(peer);
+		self.throttle.clear(src);
 		service::accept(session).await.map_err(|_| "client left")?;
 		Ok((via, view_only))
 	}
@@ -261,17 +229,18 @@ impl Gate {
 		first: AuthAttempt,
 		session: &mut Session,
 		peer: &str,
+		src: &Source,
 		policy: &Policy,
 	) -> Result<(AuthVia, bool), Refusal> {
-		if self.locked_out(peer, Instant::now()) {
+		if self.throttle.locked_out(src, Instant::now()) {
 			return Err("locked out");
 		}
 		let tried_password = !first.is_empty();
-		if let Some(via) = self.check(first, session, policy).await {
-			return Ok((via, false));
-		}
-		if tried_password && self.fail(peer, Instant::now()) {
-			return Err("locked out");
+		match self.check(first, session, policy, src).await {
+			Check::Right(via) => return Ok((via, false)),
+			Check::Locked => return Err("locked out"),
+			Check::Wrong if tried_password && self.throttle.locked_out(src, Instant::now()) => return Err("locked out"),
+			Check::Wrong => {}
 		}
 		service::need_password(session).await.map_err(|_| "client left")?;
 
@@ -307,11 +276,10 @@ impl Gate {
 				}
 				ClientAuth::Attempt(a) => {
 					idle = tokio::time::Instant::now() + RACE_IDLE;
-					if let Some(via) = self.check(a, session, policy).await {
-						return Ok((via, false));
-					}
-					if self.fail(peer, Instant::now()) {
-						return Err("locked out");
+					match self.check(a, session, policy, src).await {
+						Check::Right(via) => return Ok((via, false)),
+						Check::Wrong if !self.throttle.locked_out(src, Instant::now()) => {}
+						_ => return Err("locked out"),
 					}
 					service::need_password(session).await.map_err(|_| "client left")?;
 				}
@@ -319,7 +287,7 @@ impl Gate {
 		}
 	}
 
-	async fn totp(&self, session: &mut Session, peer: &str, secret: &str) -> Result<(), Refusal> {
+	async fn totp(&self, session: &mut Session, src: &Source, secret: &str) -> Result<(), Refusal> {
 		if !session.peer_supports_totp().await {
 			return Err("client cannot do 2FA");
 		}
@@ -338,11 +306,22 @@ impl Gate {
 					service::need_totp(session, wrong > 0).await.map_err(|_| "client left")?;
 				}
 				TotpReply::Code(code) => {
+					// Paid before looking at the code: the refusal is the same for a right one.
+					if !self.throttle.begin(src, Instant::now()) {
+						return Err("locked out");
+					}
+					if !self.throttle.take(Secret::Totp, src, Instant::now()) {
+						// Not checked, so not this source's fault: others used up the budget.
+						self.throttle.refund(src);
+						return Err("too many wrong 2FA codes");
+					}
 					if pulsar_core::totp::code_valid_now(secret, &code) {
+						self.throttle.refund(src);
+						self.throttle.give_back(Secret::Totp, src);
 						return Ok(());
 					}
 					wrong += 1;
-					if self.fail(peer, Instant::now()) || wrong >= TOTP_MAX_WRONG {
+					if wrong >= TOTP_MAX_WRONG {
 						return Err("wrong 2FA code");
 					}
 					service::need_totp(session, true).await.map_err(|_| "client left")?;
@@ -391,41 +370,89 @@ mod tests {
 		assert!(g.otp().is_empty());
 	}
 
-	#[test]
-	fn five_wrong_attempts_lock_a_peer_out_for_five_minutes() {
-		let g = gate();
-		let t0 = Instant::now();
-		for i in 0..4 {
-			assert!(!g.fail("1.2.3.4", t0 + Duration::from_secs(i)));
-		}
-		assert!(!g.locked_out("1.2.3.4", t0 + Duration::from_secs(5)));
-		assert!(g.fail("1.2.3.4", t0 + Duration::from_secs(5)));
-		assert!(g.locked_out("1.2.3.4", t0 + Duration::from_secs(6)));
-		assert!(!g.locked_out("5.6.7.8", t0 + Duration::from_secs(6)), "per peer");
-		assert!(!g.locked_out("1.2.3.4", t0 + Duration::from_secs(5) + LOCKOUT + Duration::from_secs(1)));
-		// A served lockout starts over.
-		assert!(!g.fail("1.2.3.4", t0 + LOCKOUT + Duration::from_secs(10)));
+	const SECRET: &str = "JBSWY3DPEHPK3PXP";
+
+	/// A code that is right now (tried out on four threads; core only checks codes).
+	fn right_code() -> String {
+		std::thread::scope(|s| {
+			let parts: Vec<_> = (0..4)
+				.map(|t| s.spawn(move || (t..1_000_000).step_by(4).map(|n| format!("{n:06}")).find(|c| pulsar_core::totp::code_valid_now(SECRET, c))))
+				.collect();
+			parts.into_iter().find_map(|p| p.join().unwrap()).expect("a valid code")
+		})
 	}
 
-	#[test]
-	fn many_wrong_guesses_rotate_the_one_time_password() {
-		let g = gate();
-		let otp = g.otp();
-		let t0 = Instant::now();
-		for i in 0..GLOBAL_FAILS {
-			g.fail(&format!("peer{i}"), t0);
-		}
-		assert_ne!(g.otp(), otp);
+	/// One session through the gate over loopback. The client answers a 2FA prompt with `code` and
+	/// gives up when anything was wrong.
+	async fn connect(g: &Gate, src: &Source, policy: &Policy, password: &str, code: &str) -> Result<AuthVia, Refusal> {
+		use pulsar_core::{NetworkMode, Node};
+		use service::HostAuth;
+		let any = "127.0.0.1:0".parse().unwrap();
+		// The relay address is never contacted: neither end registers.
+		let host = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
+		let node = Node::bind(any, any, NetworkMode::P2pOnly).await.unwrap();
+		let mut c = node.connect_direct(host.local_addr().unwrap(), None).await.unwrap();
+		let mut h = host.next_incoming().await.unwrap();
+		service::send_auth(&mut c, password).await.unwrap();
+		let client = async {
+			loop {
+				match service::recv_host_auth(&mut c).await {
+					HostAuth::NeedTotp(false) => service::send_totp(&mut c, code).await.unwrap(),
+					HostAuth::Other => {}
+					HostAuth::NeedPassword | HostAuth::NeedTotp(true) => return false,
+					HostAuth::Ok | HostAuth::Denied | HostAuth::Gone => return true,
+				}
+			}
+		};
+		let gate = g.admit(&mut h, "peer", src, policy, false, false);
+		tokio::pin!(gate);
+		let verdict = tokio::select! {
+			v = &mut gate => v,
+			answered = client => if answered { gate.await } else { Err("gave up") },
+		};
+		verdict.map(|(via, _)| via)
 	}
 
-	#[test]
-	fn success_clears_the_peer_count() {
+	#[tokio::test]
+	async fn passwords_are_not_checked_over_the_limits() {
 		let g = gate();
-		let t0 = Instant::now();
+		let policy = Policy { connect_password: "sezam".into(), ..Policy::default() };
+		let owner = Source::Known([7; 32]);
+		assert_eq!(connect(&g, &Source::Id(1), &policy, "sezam", "").await, Ok(AuthVia::Password));
 		for _ in 0..4 {
-			g.fail("p", t0);
+			assert_eq!(connect(&g, &Source::Id(1), &policy, "yanlis", "").await, Err("gave up"));
 		}
-		g.clear("p");
-		assert!(!g.fail("p", t0), "the count started over");
+		// The fifth wrong one, and then the right one.
+		assert_eq!(connect(&g, &Source::Id(1), &policy, "yanlis", "").await, Err("locked out"));
+		assert_eq!(connect(&g, &Source::Id(1), &policy, "sezam", "").await, Err("locked out"));
+
+		// Strangers with an ID each use up what is left of their budget (20 - 5).
+		for id in 2..17 {
+			assert_eq!(connect(&g, &Source::Id(id), &policy, "yanlis", "").await, Err("gave up"));
+		}
+		assert_eq!(connect(&g, &Source::Id(99), &policy, "sezam", "").await, Err("gave up"), "not checked");
+		// The one-time password still works for them, the connect password for a known device.
+		assert_eq!(connect(&g, &Source::Id(99), &policy, &g.otp(), "").await, Ok(AuthVia::OneTime));
+		assert_eq!(connect(&g, &owner, &policy, "sezam", "").await, Ok(AuthVia::Password));
+	}
+
+	#[tokio::test]
+	async fn two_factor_codes_are_limited_with_unattended_access() {
+		let g = gate();
+		let policy = Policy { unattended: true, totp_secret: SECRET.into(), ..Policy::default() };
+		// A fresh ID for every guess. "x" is never a valid code.
+		for id in 1..=10 {
+			assert_eq!(connect(&g, &Source::Id(id), &policy, "", "x").await, Err("gave up"));
+		}
+		let code = right_code();
+		assert_eq!(connect(&g, &Source::Id(99), &policy, "", &code).await, Err("too many wrong 2FA codes"));
+		assert_eq!(connect(&g, &Source::Known([7; 32]), &policy, "", &code).await, Ok(AuthVia::Unattended));
+
+		// A locked-out source gets no guess per session either.
+		let g = gate();
+		for _ in 0..5 {
+			assert_eq!(connect(&g, &Source::Id(1), &policy, "", "x").await, Err("gave up"));
+		}
+		assert_eq!(connect(&g, &Source::Id(1), &policy, "", &code).await, Err("locked out"));
 	}
 }

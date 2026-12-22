@@ -110,7 +110,9 @@ struct Owner {
 /// An accepted session as [`Host`]'s calls reach it.
 pub(crate) struct Link {
 	pub out: tokio::sync::mpsc::Sender<pulsar_core::service::DataMsg>,
-	/// Its controls are blocked: its input is dropped.
+	/// The device's static key.
+	pub key: Option<[u8; 32]>,
+	/// Its controls are blocked: its input is dropped, and so are its files, clipboard and launches.
 	pub blocked: Arc<std::sync::atomic::AtomicBool>,
 	/// The wake details it may have (`session::sends_wake_info`): held back while it is blocked, sent when it is
 	/// given the controls.
@@ -153,6 +155,8 @@ pub(crate) struct HostShared {
 	pub pairing: Option<std::path::PathBuf>,
 	/// Devices let in: key -> (live sessions, when the last one was let in). See `preauthorized`.
 	preauth: Mutex<HashMap<[u8; 32], (usize, std::time::Instant)>>,
+	/// Devices whose controls the host's user took. See [`HostShared::keeps_blocked`].
+	blocked_keys: Mutex<std::collections::HashSet<[u8; 32]>>,
 	/// Player numbers in use: the session that has each (see `session::player_for`).
 	pub players: Mutex<[Option<u64>; crate::backend::MAX_PLAYERS]>,
 	/// `Config::start_view_only`: a new session starts with its controls blocked until the host's user gives them
@@ -189,6 +193,24 @@ impl HostShared {
 			e.0 = e.0.saturating_sub(1);
 			e.1 = std::time::Instant::now();
 		}
+	}
+
+	/// The device's controls were taken or given ([`Host::set_blocked`], or let in anew with them).
+	pub(crate) fn note_blocked(&self, key: &[u8; 32], blocked: bool) {
+		let mut g = self.blocked_keys.lock().unwrap();
+		if blocked {
+			g.insert(*key);
+		} else {
+			g.remove(key);
+		}
+	}
+
+	/// A session of this device that nobody let in by hand (paired, unattended, here a moment ago) starts
+	/// without control: it has a session without control, or the host's user took its controls and has not
+	/// given them back. Otherwise connecting again would undo that.
+	pub(crate) fn keeps_blocked(&self, key: &[u8; 32]) -> bool {
+		let live = self.links.lock().unwrap().values().any(|l| l.key.as_ref() == Some(key) && l.blocked.load(std::sync::atomic::Ordering::SeqCst));
+		live || self.blocked_keys.lock().unwrap().contains(key)
 	}
 
 	/// Forget every grace (access changed, pairing revoked): the next connect proves itself,
@@ -318,6 +340,7 @@ impl Host {
 			counters: Arc::new(StreamCounters::default()),
 			pairing: config.config_path.as_ref().and_then(|p| p.parent()).map(crate::pairing::path_in),
 			preauth: Mutex::new(HashMap::new()),
+			blocked_keys: Mutex::default(),
 			players: Mutex::new([None; crate::backend::MAX_PLAYERS]),
 			start_view_only: std::sync::atomic::AtomicBool::new(core.start_view_only),
 		});
@@ -521,17 +544,21 @@ impl Host {
 		}
 	}
 
-	/// Take the controls away from one client (it keeps watching) or give them back. Taking them releases what it
+	/// Take the controls away from one client (it keeps watching) or give them back. Without them its files,
+	/// clipboard and game launches are refused too, and it cannot pair unasked. Taking them releases what it
 	/// holds down (keys, buttons, pads), so nothing stays pressed on this host; giving them sends the wake details
 	/// a trusted session may have (held back while it had no control). A session that watches a shared stream
 	/// plays on devices of its own once it has the controls (with a sink that takes several players).
 	pub fn set_blocked(&self, session: u64, blocked: bool) {
 		use std::sync::atomic::Ordering;
-		let Some((flag, out, wake)) =
-			self.shared.links.lock().unwrap().get(&session).map(|l| (l.blocked.clone(), l.out.clone(), l.wake.clone()))
+		let Some((flag, out, wake, key)) =
+			self.shared.links.lock().unwrap().get(&session).map(|l| (l.blocked.clone(), l.out.clone(), l.wake.clone(), l.key))
 		else {
 			return;
 		};
+		if let Some(key) = key {
+			self.shared.note_blocked(&key, blocked);
+		}
 		let player = self.shared.players.lock().unwrap().iter().position(|p| *p == Some(session));
 		// Under the input lock: the session's input handler checks the flag under it too, so no event slips in after
 		// the release.

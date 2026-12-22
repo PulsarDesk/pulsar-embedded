@@ -75,6 +75,10 @@ struct RigOptions {
 	players: bool,
 	/// `HostExtras::wake_info`.
 	wake: Option<(String, u64)>,
+	/// `HostExtras::files`.
+	files: Option<pulsar_host_engine::FsRoots>,
+	/// `HostExtras::games`.
+	games: Option<Arc<dyn pulsar_host_engine::GameLibrary>>,
 }
 
 impl RigOptions {
@@ -92,6 +96,8 @@ impl RigOptions {
 			start_view_only: false,
 			players: false,
 			wake: None,
+			files: None,
+			games: None,
 		}
 	}
 }
@@ -150,7 +156,7 @@ async fn rig(o: RigOptions) -> Option<Rig> {
 		}))
 	});
 	let wake_info = o.wake.map(|w| -> pulsar_host_engine::WakeInfoFn { Arc::new(move || Some(w.clone())) });
-	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, wake_info, ..HostExtras::default() })
+	let host = Host::start(config, backends, sink, HostExtras { approver, drop_filter: o.drop_filter, wake_info, files: o.files, games: o.games, ..HostExtras::default() })
 		.await
 		.unwrap();
 	host.wait_registered(Duration::from_secs(5)).await.expect("the host registers with the local relay");
@@ -840,6 +846,117 @@ async fn a_new_connection_starts_without_control_until_the_host_gives_it() {
 	client.send_input(InputEvent::Key { code: 32, down: true });
 	tokio::time::sleep(Duration::from_millis(500)).await;
 	assert!(!rig.input.events.lock().unwrap()[seen..].iter().any(|e| matches!(e, InputEvent::Key { code: 32, .. })));
+	client.disconnect().await;
+	rig.host.stop().await;
+}
+
+/// Notes the games it is told to start.
+#[derive(Default)]
+struct LogGames(Mutex<Vec<String>>);
+
+impl pulsar_host_engine::GameLibrary for LogGames {
+	fn list(&self) -> Vec<pulsar_client_engine::pulsar_core::GameInfo> {
+		Vec::new()
+	}
+	fn launch(&self, id: &str) {
+		self.0.lock().unwrap().push(id.into());
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_control_there_are_no_files_clipboard_launches_or_silent_pairing() {
+	use pulsar_client_engine::pulsar_core::service::DataMsg;
+	let folder = scratch();
+	std::fs::write(folder.join("save.bin"), b"data").unwrap();
+	let games = Arc::new(LogGames::default());
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	o.start_view_only = true;
+	o.files = Some(pulsar_host_engine::FsRoots(vec![(String::from("d"), folder.clone())], Vec::new()));
+	o.games = Some(games.clone());
+	let Some(rig) = rig(o).await else { return };
+	let rec = Rec::default();
+	let mut p = rig.params();
+	p.password = rig.host.one_time_password();
+	p.launch = Some(String::from("CUSA00001"));
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
+	until("it watches", Duration::from_secs(10), || rec.frames() >= 10).await;
+	let ask = |id: u32| {
+		client.send_data(DataMsg::Clipboard("text".into()));
+		client.send_data(DataMsg::FsList { path: "d".into() });
+		client.send_data(DataMsg::FsGet { path: "d/save.bin".into() });
+		client.send_data(DataMsg::FileBegin { id, name: "up".into(), size: 2, chunks: 1 });
+	};
+	let finish = |id: u32| {
+		client.send_data(DataMsg::FileChunk { id, index: 0, data: vec![1, 2] });
+		client.send_data(DataMsg::FileEnd { id });
+	};
+	let listed = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FsEntries { entries, .. }) if entries.iter().any(|e| e.name == "save.bin"));
+	let refused = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FsEntries { entries, .. }) if entries.iter().any(|e| e.sentinel));
+	let content = |e: &ClientEvent| matches!(e, ClientEvent::Data(DataMsg::FileChunk { .. }));
+	let took = || rig.host_events().iter().any(|e| matches!(e, HostEvent::Clipboard { .. } | HostEvent::File { .. }));
+
+	ask(1);
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	finish(1);
+	client.send_data(DataMsg::PairRequest { name: "Laptop".into() });
+	until("the refusals", Duration::from_secs(5), || {
+		rec.has_event(refused) && rec.has_event(|e| matches!(e, ClientEvent::Data(DataMsg::PairResult { paired: false, .. })))
+	})
+	.await;
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	assert!(!rec.has_event(listed) && !rec.has_event(content), "files without control");
+	assert!(!took(), "clipboard or upload without control");
+	assert!(games.0.lock().unwrap().is_empty(), "a launch without control");
+	assert!(pulsar_host_engine::pairing::paired_devices(&rig.dir).is_empty());
+
+	// Control given: all of it works.
+	let session = started(&rig)[0].session;
+	rig.host.set_blocked(session, false);
+	ask(2);
+	tokio::time::sleep(Duration::from_millis(300)).await;
+	finish(2);
+	until("the files", Duration::from_secs(5), || rec.has_event(listed) && rec.has_event(content)).await;
+	until("the upload and the clipboard", Duration::from_secs(5), || {
+		let ev = rig.host_events();
+		ev.iter().any(|e| matches!(e, HostEvent::Clipboard { .. })) && ev.iter().any(|e| matches!(e, HostEvent::File { msg: DataMsg::FileEnd { id: 2 }, .. }))
+	})
+	.await;
+	client.disconnect().await;
+	rig.host.stop().await;
+	let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connecting_again_does_not_give_blocked_controls_back() {
+	let mut o = RigOptions::new(Codec::H264);
+	o.unattended = false;
+	let Some(rig) = rig(o).await else { return };
+	let rec = Rec::default();
+	let mut p = rig.params();
+	p.password = rig.host.one_time_password();
+	let client = Client::connect(&rig.client_config("a.key"), p, Box::new(rec.clone())).await.unwrap();
+	until("frames", Duration::from_secs(10), || rec.frames() >= 5).await;
+	assert!(!started(&rig)[0].blocked);
+	client.send_data(pulsar_client_engine::pulsar_core::service::DataMsg::PairRequest { name: "Laptop".into() });
+	until("the pairing", Duration::from_secs(5), || pulsar_host_engine::pairing::paired_devices(&rig.dir).len() == 1).await;
+	rig.host.set_blocked(started(&rig)[0].session, true);
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || rig.host_events().iter().any(|e| matches!(e, HostEvent::SessionEnded { .. }))).await;
+
+	// In by the pairing: still blocked.
+	rig.host.forget_grace();
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.unwrap();
+	until("the second session", Duration::from_secs(5), || started(&rig).len() == 2).await;
+	assert!(started(&rig)[1].blocked);
+	rig.host.set_blocked(started(&rig)[1].session, false);
+	client.disconnect().await;
+	until("the session ends", Duration::from_secs(5), || rig.host_events().iter().filter(|e| matches!(e, HostEvent::SessionEnded { .. })).count() >= 2).await;
+
+	// The controls were given back: so they stay.
+	let client = Client::connect(&rig.client_config("a.key"), rig.params(), Box::new(Rec::default())).await.unwrap();
+	until("the third session", Duration::from_secs(5), || started(&rig).len() == 3).await;
+	assert!(!started(&rig)[2].blocked);
 	client.disconnect().await;
 	rig.host.stop().await;
 }

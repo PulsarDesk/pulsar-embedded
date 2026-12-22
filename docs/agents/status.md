@@ -23,6 +23,15 @@ Public summary. The detailed work log (with test machines and addresses) is kept
 
 See the README's "Known limitations".
 
+## 2026-12-22: host access limits (untested on the console)
+
+- Wrong passwords and 2FA codes are limited per source and in all (`pulsar-host-engine` `throttle.rs`; rules in
+  `docs/spec/session-protocol.md` section 4.2). `known_clients.json` keeps the keys of clients with a budget of
+  their own; it grants no access.
+- A client without control gets no files, clipboard or launches, and pairs only when the person at the console says
+  yes. Controls taken from a device stay taken when it connects again unasked, until they are given back.
+- File manager: `/data/pulsar-ps5` is hidden; received files are the top folder `received`.
+
 ## 2026-12-04: watch-only sessions (desktop issue #19; untested on the console)
 
 - Host: Settings › Hosting › "Start new connections without control" (`Config::start_view_only` in `config.json`,

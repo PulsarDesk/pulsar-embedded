@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, Notify, OwnedMutexGuard};
 use crate::backend::{Feedback, VideoParams, VideoStream};
 use crate::config::{BusyPolicy, HostEvent, PeerInfo, StreamInfo};
 use crate::host::{Claim, HostShared};
+use crate::throttle::Source;
 use crate::stream::{
 	forward_audio, forward_video, AudioRun, ForwardCfg, StreamCounters, TsClock, VideoRun, VideoShared, VideoStart,
 	FEC_OFF, FEC_RS, FEC_XOR, RESTART_SEQ_JUMP,
@@ -794,18 +795,15 @@ fn make_on_stats(ctx: Arc<Ctx>, policy: FecPolicy) -> Box<dyn FnMut(ClientStats)
 	})
 }
 
-async fn peer_label(session: &Session) -> (String, String, Option<IpAddr>) {
+/// The peer as the events name it (its relay ID, else its address), and its address.
+async fn peer_label(session: &Session) -> (String, Option<IpAddr>) {
 	let addr = session.peer_addr().await;
-	let ip = addr.map(|a| a.ip());
-	// The throttle key: the relay id, or the IP without the port (as the desktop host).
-	if session.peer().0 != 0 {
-		let id = session.peer().grouped();
-		(id.clone(), id, ip)
+	let label = if session.peer().0 != 0 {
+		session.peer().grouped()
 	} else {
-		let label = addr.map(|a| a.to_string()).unwrap_or_else(|| "?".into());
-		let key = ip.map(|i| i.to_string()).unwrap_or_else(|| label.clone());
-		(label, key, ip)
-	}
+		addr.map(|a| a.to_string()).unwrap_or_else(|| "?".into())
+	};
+	(label, addr.map(|a| a.ip()))
 }
 
 /// Whether a session gets the host's wake details ([`crate::HostExtras::wake_info`]): a device that proved itself
@@ -819,14 +817,18 @@ fn sends_wake_info(via: crate::config::AuthVia, view_only: bool) -> bool {
 /// Serve one incoming session from the gate to its teardown.
 pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let sid = session.id();
-	let (peer, throttle_key, peer_ip) = peer_label(&session).await;
+	let (peer, peer_ip) = peer_label(&session).await;
 	let pubkey = session.peer_pubkey().await;
 	let paired = match (&host.pairing, &pubkey) {
 		(Some(path), Some(key)) => crate::pairing::is_paired(path, key),
 		_ => false,
 	};
 	let preauthorized = pubkey.as_ref().is_some_and(|k| host.preauthorized(k));
-	let (via, view_only) = match host.gate.admit(&mut session, &throttle_key, &host.policy(), paired, preauthorized).await {
+	// Whom its wrong guesses count against: a device this host knows by its key, else its ID or address.
+	let known = pubkey.filter(|k| host.pairing.as_ref().is_some_and(|path| crate::pairing::is_known(path, k)));
+	let src = Source::new(known, session.peer().0, peer_ip);
+	let policy = host.policy();
+	let (via, view_only) = match host.gate.admit(&mut session, &peer, &src, &policy, paired, preauthorized).await {
 		Ok(v) => v,
 		Err(reason) => {
 			tracing::info!(%peer, reason, "client not let in");
@@ -834,10 +836,18 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			return;
 		}
 	};
+	// It proved a lasting secret: from now on it has a guess budget of its own.
+	if let (Some(path), Some(key)) = (&host.pairing, &pubkey) {
+		if via == crate::config::AuthVia::Password || policy.needs_totp(via) {
+			crate::pairing::note_known(path, key);
+		}
+	}
 	let relayed = !matches!(session.live_transport().await, Transport::Direct);
 	// "Start new connections without control": its controls start blocked until the host's user gives them
-	// (`Host::set_blocked`). The session is otherwise what the gate let in (wake details, files, pairing).
-	let blocked_at_start = !view_only && host.start_view_only.load(Ordering::SeqCst);
+	// (`Host::set_blocked`). So does a device whose controls are blocked when it connects again unasked.
+	let unasked = matches!(via, crate::config::AuthVia::PreAuth | crate::config::AuthVia::Unattended | crate::config::AuthVia::Paired);
+	let inherited = unasked && pubkey.is_some_and(|k| host.keeps_blocked(&k));
+	let blocked_at_start = !view_only && (host.start_view_only.load(Ordering::SeqCst) || inherited);
 	let info = PeerInfo {
 		session: sid,
 		peer: peer.clone(),
@@ -850,6 +860,9 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	// A watcher proved nothing: it gives no grace to the next connect.
 	let graced = match pubkey {
 		Some(k) if !view_only => {
+			if !unasked {
+				host.note_blocked(&k, false);
+			}
 			host.preauth_add(k);
 			Some(k)
 		}
@@ -872,7 +885,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 		credential: *credential,
 		port: pulsar_core::wake::PS5_DDP_PORT,
 	});
-	host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), blocked: blocked.clone(), wake: wake_msg });
+	host.links.lock().unwrap().insert(sid, crate::host::Link { out: out_tx.clone(), key: pubkey, blocked: blocked.clone(), wake: wake_msg });
 	let ctx = Arc::new(Ctx {
 		sid,
 		wake,
@@ -899,6 +912,11 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 	let manager = tokio::spawn(manage_streams(host.clone(), ctx.clone(), req_rx));
 
 	let reason = {
+		// Files, the clipboard, launching and pairing unasked need control, like input does. Read per message.
+		let allowed = {
+			let blocked = blocked.clone();
+			move || !view_only && !blocked.load(Ordering::SeqCst)
+		};
 		let handlers = DataHandlers {
 			outbound: Some(out_rx),
 			game_art: Box::new({
@@ -938,6 +956,7 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 				peer.clone(),
 				pubkey,
 				if view_only { None } else { Some(via) },
+				allowed.clone(),
 				ctx.out.clone(),
 				{
 					let host = host.clone();
@@ -953,16 +972,44 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 				move |text: String| (host.events)(HostEvent::Chat { session: sid, text })
 			}),
 			on_clipboard: Box::new({
-				let host = host.clone();
-				move |text: String| (host.events)(HostEvent::Clipboard { session: sid, text })
+				let (host, allowed) = (host.clone(), allowed.clone());
+				move |text: String| {
+					if allowed() {
+						(host.events)(HostEvent::Clipboard { session: sid, text });
+					}
+				}
 			}),
 			on_file: Box::new({
-				let host = host.clone();
-				move |msg: DataMsg| (host.events)(HostEvent::File { session: sid, msg })
+				let (host, ctx, allowed) = (host.clone(), ctx.clone(), allowed.clone());
+				// Uploads that began with control. One that loses it half way gets no end: never reported as received.
+				let mut open = std::collections::HashSet::new();
+				move |msg: DataMsg| {
+					let take = match &msg {
+						DataMsg::FileBegin { id, .. } if allowed() => {
+							open.insert(*id);
+							true
+						}
+						DataMsg::FileBegin { .. } => {
+							tracing::info!(session = sid, "file refused: this client has no control");
+							crate::files::refuse_upload(&ctx.out);
+							false
+						}
+						DataMsg::FileEnd { id } => open.remove(id) && allowed(),
+						DataMsg::FileChunk { id, .. } => {
+							if !allowed() {
+								open.remove(id);
+							}
+							open.contains(id)
+						}
+						_ => false,
+					};
+					if take {
+						(host.events)(HostEvent::File { session: sid, msg });
+					}
+				}
 			}),
-			// A device let in to watch only gets no files either.
-			on_fs: match host.files.clone().filter(|_| !view_only) {
-				Some(roots) => Box::new(crate::files::on_fs(roots, ctx.out.clone())),
+			on_fs: match host.files.clone() {
+				Some(roots) => Box::new(crate::files::on_fs(roots, ctx.out.clone(), allowed.clone())),
 				None => Box::new(|_| {}),
 			},
 			..DataHandlers::default()
@@ -1006,6 +1053,10 @@ pub(crate) async fn run(host: Arc<HostShared>, mut session: Session) {
 			}
 		};
 		let on_launch = move |id: String| {
+			if !allowed() {
+				tracing::info!(session = sid, "launch refused: this client has no control");
+				return;
+			}
 			if let Some(g) = &launcher {
 				g.launch(&id);
 			}

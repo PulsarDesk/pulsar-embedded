@@ -133,6 +133,16 @@ shown as `xxxx-xxxx` (core/service.rs:108-120); generated when going online unle
 on every successful use (desk/commands.rs:303-328), compared ignoring case and dashes. 20 wrong guesses
 host-wide force a rotation (desk/auth.rs:59, 167-196).
 
+Guess limits of the PS5 host (`pulsar-host-engine` `throttle.rs`): every password or 2FA guess is charged
+before it is checked and given back when it was right. 5 wrong ones per source (relay ID, IPv4 address, IPv6
+/64, or the key of a known device) → 300 s lockout. All strangers together share 20 wrong guesses at the
+connect password and 10 at the 2FA code, plus one per 5 minutes; over that a guess is answered like a wrong
+one, and the one-time password still works. Paired devices and those in `known_clients.json` (clients that
+proved the connect password or a 2FA code; it grants no access) have budgets of their own.
+
+A client without control (let in to watch, or its controls are blocked) keeps the stream, the game list and
+chat. Its files, clipboard and launches are refused, like its input, and pairing asks the person at the host.
+
 2FA: when `Config::totp_secret` is set and the session came in by password, unattended or pairing (not
 by the operator's Allow, not by PreAuth) the host requires a TOTP code before accepting
 (desk/pairing.rs:198-203): refuse if `!session.peer_supports_totp()`; send `NeedTotp(false)`; read with
