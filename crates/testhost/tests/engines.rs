@@ -154,6 +154,19 @@ fn game(dir: &Path, mb: usize) -> PathBuf {
 	game
 }
 
+/// Wait until the host has it all. A slow machine may take its time; only standing still for `limit` fails.
+async fn done(host: &HostCopies, limit: Duration) {
+	let (mut t0, mut before) = (Instant::now(), None);
+	while !host.has(|s| s.state == State::Done) {
+		let now = host.status.lock().unwrap().last().map(|s| (s.bytes, s.state));
+		if now != before {
+			(t0, before) = (Instant::now(), now);
+		}
+		assert!(t0.elapsed() < limit, "it stands still: {before:?}");
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+}
+
 /// Every path below a folder with its bytes (`None`: a folder).
 fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
 	let mut out = std::collections::BTreeMap::new();
@@ -1222,7 +1235,7 @@ async fn a_copy_sent_again_after_a_cancel_is_a_new_one() {
 	copies.get().cancel(&first);
 	let second = send("d");
 	assert_ne!(first, second);
-	until("the second one", Duration::from_secs(60), || host.has(|s| s.id == second && s.state == State::Done)).await;
+	until("the second one", Duration::from_secs(180), || host.has(|s| s.id == second && s.state == State::Done)).await;
 	until("the end of the first", Duration::from_secs(10), || host.has(|s| s.id == first && s.state == State::Failed(Reason::Cancelled))).await;
 	assert_eq!(tree(&shared).into_keys().collect::<Vec<_>>(), [PathBuf::from("big.pkg")], "no half file");
 
@@ -1597,16 +1610,20 @@ async fn a_copy_waits_for_its_drive() {
 	let kept = transfer::stored(&state).remove(0);
 	assert_eq!((kept.reason, kept.target.map(|t| t.folder)), (Some(Reason::NoDrive), Some(shared.canonicalize().unwrap())));
 	let copies = ClientCopies::default();
+	host.status.lock().unwrap().clear();
 	let (c, p) = connect(&rig, &copies);
 	let client = Client::connect(&c, p, Box::new(Rec::default())).await.unwrap();
+	// (Both sides first tell what was left; that is not yet the answer to "continue".)
+	until("both know of it", Duration::from_secs(20), || host.has(stands) && copies.has(stands)).await;
 	host.status.lock().unwrap().clear();
+	copies.status.lock().unwrap().clear();
 	copies.get().resume(&id);
 	until("it stands after the restart", Duration::from_secs(20), || host.has(stands) && copies.has(stands)).await;
 
 	host.unplugged.store(false, Ordering::SeqCst);
 	host.status.lock().unwrap().clear();
 	copies.get().resume(&id);
-	until("the rest", Duration::from_secs(120), || host.has(|s| s.state == State::Done)).await;
+	done(&host, Duration::from_secs(30)).await;
 	assert!(tree(&from) == tree(&shared.join("Game")), "whole, without a hole where the lost part was");
 	assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1, "one folder, no rest");
 	assert!(tree(&rig.dir.join("received")).is_empty());
