@@ -473,6 +473,8 @@ pub(crate) async fn connect(cfg: &ClientConfig, p: ConnectParams, sink: Box<dyn 
 		// Raw only to a host that advertises it, and only in stereo; the desktop client's fallback is High.
 		audio_quality: audio_quality_for(p.audio_quality, p.audio_layout, has(&caps.features, media::FEAT_AUDIO_RAW)),
 		audio_fec: p.audio && p.fec,
+		// The decoder is fixed before the stream starts: the host's error, not another codec.
+		follows_codec: false,
 	};
 	service::request_stream(&mut sess, &req).await.map_err(ClientError::Connect)?;
 	let requested_at = Instant::now();
