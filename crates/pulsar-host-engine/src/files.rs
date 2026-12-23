@@ -438,14 +438,16 @@ mod tests {
 	}
 
 	/// Folders of file systems that keep no birth time (as many a drive's) often have the same number: both of these
-	/// are number 1. Only one of them is private.
+	/// are number 1. Only one of them is private. (A machine that mounted both within one clock tick gives them the
+	/// same time too: they cannot be told apart then, and both stay hidden.)
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn another_file_systems_folder_with_the_same_number_is_not_denied() {
 		let roots = FsRoots(vec![("all".into(), "/".into())], vec!["/proc".into()]);
 		assert!(roots.resolve("all/proc").is_none());
-		if id(Path::new("/proc")).map(|i| i.ino) == id(Path::new("/sys")).map(|i| i.ino) {
-			assert!(roots.resolve("all/sys").is_some());
+		let (proc, sys) = (id(Path::new("/proc")).unwrap(), id(Path::new("/sys")).unwrap());
+		if proc.ino == sys.ino {
+			assert_eq!(roots.resolve("all/sys").is_some(), proc.stamp != sys.stamp);
 		}
 	}
 
