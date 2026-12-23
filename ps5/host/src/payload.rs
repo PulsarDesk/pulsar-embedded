@@ -583,7 +583,8 @@ impl HostControl for HostManager {
 			id: st.id.map(|id| format!("{id:09}")),
 			name: st.name.clone(),
 			relay_ok: st.relay_ok,
-			session: st.session.as_ref().map(|(_, s)| HostSession {
+			session: st.session.as_ref().map(|(id, s)| HostSession {
+				id: *id,
 				watchers: st.others.len() as u32,
 				watching: st
 					.others

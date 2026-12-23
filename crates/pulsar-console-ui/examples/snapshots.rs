@@ -299,6 +299,7 @@ fn main() {
 	rig.set(|st| {
 		if let HostState::Running { session, .. } = &mut st.host {
 			*session = Some(HostSession {
+				id: 1,
 				peer: String::from("Alex\u{2019}s Laptop"),
 				codec: String::from("HEVC"),
 				width: 3840,

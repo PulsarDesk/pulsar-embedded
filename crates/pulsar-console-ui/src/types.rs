@@ -580,6 +580,8 @@ impl Default for Settings {
 /// A client connected to this console while it hosts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostSession {
+	/// The host's session id: another connection has another one, also of the same device.
+	pub id: u64,
 	pub peer: String,
 	pub codec: String,
 	pub width: u32,

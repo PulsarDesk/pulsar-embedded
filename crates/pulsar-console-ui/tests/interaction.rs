@@ -1248,6 +1248,36 @@ fn host_tools_for_the_connected_device() {
 	assert_eq!(rig.take(), vec![Action::HostNewPassword]);
 }
 
+/// The device whose options are open leaves and another one is connected: the options close, so Disconnect cannot
+/// hit the other one.
+#[test]
+fn host_tools_close_when_their_device_leaves() {
+	let mut rig = Rig::new(busy_state());
+	let connect = |rig: &mut Rig, id: Option<u64>| {
+		rig.set(|s| {
+			if let HostState::Running { session, .. } = &mut s.host {
+				*session = id.map(|id| HostSession { id, peer: String::from("Laptop"), ..HostSession::default() });
+			}
+		})
+	};
+	rig.press(buttons::DOWN);
+	for next in [None, Some(2)] {
+		connect(&mut rig, Some(1));
+		rig.press(buttons::OPTIONS);
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		// News of the same session changes nothing.
+		rig.set(|s| {
+			if let HostState::Running { session: Some(s), .. } = &mut s.host {
+				s.rtt_ms += 1;
+			}
+		});
+		assert_eq!(rig.ui.screen(), Screen::Dialog);
+		connect(&mut rig, next);
+		assert_eq!(rig.ui.screen(), Screen::Home);
+		assert!(rig.take().is_empty());
+	}
+}
+
 #[test]
 fn settings_scroll_and_search() {
 	let mut rig = Rig::new(busy_state());

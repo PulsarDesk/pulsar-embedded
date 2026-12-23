@@ -139,6 +139,7 @@ fn turkish_walkthrough() {
 		{
 			*incoming = None;
 			*session = Some(HostSession {
+				id: 1,
 				peer: String::from("Gaming PC"),
 				codec: String::from("HEVC"),
 				width: 1920,

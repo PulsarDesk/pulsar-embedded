@@ -5,7 +5,7 @@ use crate::gfx::{clamp01, round_i, R, SH, SW};
 use crate::home::HomeState;
 use crate::i18n::{tr, trf};
 use crate::keyboard::{KbPurpose, KbResult, Keyboard};
-use crate::modal::Modal;
+use crate::modal::{DialogKind, Modal};
 use crate::pad::{Ev, PadTracker};
 use crate::scene::{self, Scene};
 use crate::settings::SettingsView;
@@ -490,6 +490,18 @@ impl Ui {
 		let was_stream = matches!(self.app.client, ClientState::Streaming(_));
 		let old = std::mem::replace(&mut self.app, state.clone());
 		self.settings = self.menu_settings();
+		// The options of a device that has left: its rows would act on the one that is connected now.
+		if let Some(Modal::Dialog(d)) = &self.modal {
+			if let DialogKind::HostTools { session: true, id, .. } = d.kind {
+				let now = match &self.app.host {
+					HostState::Running { session, .. } => session.as_ref().map(|s| s.id),
+					_ => None,
+				};
+				if now != Some(id) {
+					self.modal = None;
+				}
+			}
+		}
 
 		if client_changed {
 			let new = self.app.client.clone();

@@ -466,7 +466,8 @@ impl Ui {
 					let peer = session.as_ref().map(|s| s.peer.clone());
 					let blocked = session.as_ref().is_some_and(|s| s.blocked);
 					let watching = session.as_ref().map(|s| s.watching.clone()).unwrap_or_default();
-					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), peer.as_deref(), blocked, &watching, !self.app.copies.is_empty())));
+					let id = session.as_ref().map_or(0, |s| s.id);
+					self.modal = Some(Modal::Dialog(Dialog::host_tools(self.lang(), id, peer.as_deref(), blocked, &watching, !self.app.copies.is_empty())));
 				}
 			}
 			Ev::Press(buttons::OPTIONS) => {

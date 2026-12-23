@@ -72,6 +72,8 @@ pub(crate) enum DialogKind {
 	/// Hosting: what can be done with the connected device (`session`: one is connected).
 	HostTools {
 		session: bool,
+		/// The session it is about ([`crate::types::HostSession::id`]).
+		id: u64,
 		blocked: bool,
 		/// The devices that watch the shared stream: (session id, blocked), one row each after Disconnect.
 		watching: Vec<(u64, bool)>,
@@ -195,7 +197,7 @@ impl Dialog {
 
 	/// Hosting: the connected device (message, block, disconnect), the devices watching its stream (give or take
 	/// each one's controls), the files being copied and a new one-time password.
-	pub fn host_tools(l: Language, peer: Option<&str>, blocked: bool, watching: &[crate::types::HostWatcher], files: bool) -> Dialog {
+	pub fn host_tools(l: Language, id: u64, peer: Option<&str>, blocked: bool, watching: &[crate::types::HostWatcher], files: bool) -> Dialog {
 		let watcher_rows: Vec<String> = watching
 			.iter()
 			.map(|w| format!("{} \u{00b7} {}", w.peer, tr(l, if w.blocked { "Give the controls back" } else { "Block its controls" })))
@@ -217,7 +219,7 @@ impl Dialog {
 		};
 		let body = if peer.is_some() { tr(l, "Connected to this PS5") } else { tr(l, "Nobody is connected.") };
 		let watching = if peer.is_some() { watching.iter().map(|w| (w.id, w.blocked)).collect() } else { Vec::new() };
-		Dialog::new(DialogKind::HostTools { session: peer.is_some(), blocked, watching, files }, &title, body, &rows)
+		Dialog::new(DialogKind::HostTools { session: peer.is_some(), id, blocked, watching, files }, &title, body, &rows)
 	}
 
 	/// A host seen on the network: what is known of it, and Save.
